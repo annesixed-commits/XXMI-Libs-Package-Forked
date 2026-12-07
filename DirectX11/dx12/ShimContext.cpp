@@ -1211,8 +1211,9 @@ static bool create_readback(ShimResource *resource)
 // the game has them would take its dispatch on the game's list. The memory is
 // the game's to hand out again once its list is done, so it is kept until
 // ours is. available is what the resource has from the offset on, which can be
-// less than the view of it claims: the view of skinned vertices is as large as
-// what a mod had skinned, into a buffer of ours. The copy needs no barrier: the
+// less than the view of it claims. A buffer that stands for vertices skinned
+// for a mod, whose view is as large as what the mod had skinned, is not read
+// here but from those vertices, see copy_buffer. The copy needs no barrier: the
 // buffer is in COMMON for our lists (see decays in ResourceTracker.cpp), which
 // the copy promotes from, or in upload memory, which is always readable.
 static ID3D12Resource* game_source(ShimResource *src, UINT64 *offset, UINT64 *available)
@@ -1244,14 +1245,17 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 	static bool from_staging_reported;
 	ShimResource *dst = ShimResourceOf(dst11), *src = ShimResourceOf(src11);
 	ShimResourceDesc dst_desc, src_desc;
-	ID3D12Resource *game;
-	UINT64 game_offset, game_bytes;
+	ID3D12Resource *game, *skinned;
+	UINT64 game_offset, game_bytes, skinned_bytes;
 	bool src_in_shadow, whole;
 
-	// The vertices skinned for a mod are in no buffer a list of ours could
-	// copy from, and are not there before the game's list is executed. A
-	// mod copies them to draw them again, for which knowing whose they are
-	// will do.
+	// The vertices skinned for a mod this frame are not there before the
+	// game's list is executed, and ours is executed first. A mod copies
+	// them to draw them again, for which knowing whose they are will do:
+	// the draw is given them in place of the copy (apply_overrides in
+	// DrawPath.cpp). local change 2026-12-05 (v17.1, ticket F): or to read
+	// them in a compute shader of its own, so the copy is given those of the
+	// last frame that is done, below.
 	dst->skin_va = src->foreign ? src->skin_va : 0;
 
 	ShimGetResourceDesc(dst11, &dst_desc);
@@ -1301,6 +1305,37 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 
 	if (src_in_shadow) {
 		ShimWriteBuffer(dst, dst_offset, src->shadow.data() + src_offset, size);
+	} else if (dst->resource && src->foreign && src->skin_va) {
+		// local change 2026-12-05 (v17.1, ticket F): the game's buffer
+		// holds nothing of the mod's, so the copy is of the vertices
+		// skinned for the mod in the last frame that is done
+		// (Dx12SkinnedSource): what a mod draws from it lags a frame
+		// behind the rest of the character. With none yet, in the first
+		// frame of a mesh, nothing is copied: the destination keeps what it
+		// held, zeros when the engine just made it for the copy (a committed
+		// resource of Dx12ShimCreateResource is made zeroed, and one that
+		// started in the shadow has the shadow's zeros written to it by
+		// ShimBufferToGpu), otherwise what the mod last put there. That is
+		// not the mod's vertices either, but it is finite, where the game's
+		// unwritten memory can hold anything, and a compute shader that
+		// keeps state may never shed that. A draw before the mesh was first
+		// skinned has no mark and still copies the game's region, below.
+		skinned = Dx12SkinnedSource(src->skin_va, src_offset, &skinned_bytes);
+		if (!skinned)
+			return;
+		if (size > skinned_bytes - src_offset) {
+			size = skinned_bytes - src_offset;
+			whole = false;
+		}
+		if (!Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, whole))
+			return;
+		// It went back to the common state when the game's list that
+		// wrote it had been executed, which the copy promotes from, so it
+		// needs no barrier. DrawPath may let go of it before our list is
+		// executed (forget_skin_output), so it is kept until then.
+		Dx12ShimDeferRelease(skinned);
+		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
+		Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, skinned, src_offset, size);
 	} else if (dst->resource && (game = game_source(src, &game_offset, &game_bytes))) {
 		// Reading past the end of the game's buffer fails our list's
 		// Close(), and executing that removes the device

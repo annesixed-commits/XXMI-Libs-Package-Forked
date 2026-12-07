@@ -11,11 +11,8 @@
 
 class Dx12Device;
 
-struct Dx12Transition {
-	ID3D12Resource *resource;
-	UINT subresource;
-	LONG state;
-};
+// v11.2: the same three fields as before, see Dx12ApplyTransitions
+typedef Dx12StateChange Dx12Transition;
 
 // Wraps every kind of list that is recorded through ID3D12GraphicsCommandList:
 // direct, bundle, compute and copy. Video lists are left to the game.

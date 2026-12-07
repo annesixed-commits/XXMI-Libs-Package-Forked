@@ -21,8 +21,10 @@
 #include "cursor.h"
 #include "dx12/Bridge.h"
 #include "dx12/DxilAtlas.h"
+#include "dx12/DxilPatch.h"
 #include "dx12/HashDump.h"
 #include "dx12/PipelineRegistry.h"
+#include "dx12/ResourceTracker.h"
 #include "desktop/Channel.h"
 #include <chrono>
 #include <mutex>
@@ -3203,6 +3205,20 @@ static void ParseShaderRegexSections()
 	hash = crc32c_hw(hash, &G->assemble_signature_comments, sizeof(G->assemble_signature_comments));
 	hash = crc32c_hw(hash, &G->disassemble_undecipherable_custom_data, sizeof(G->disassemble_undecipherable_custom_data));
 	hash = crc32c_hw(hash, &G->patch_cb_offsets, sizeof(G->patch_cb_offsets));
+	// local change 2026-11-23 (v13.1, not upstream): the hash for the DXIL
+	// patch cache files (dx12/DxilPatch.cpp) goes on from here with the two
+	// strings of the build that first wrote such files (v12.3: file version
+	// 1.3.3.33, commit d7e3795a) instead of this build's. With this build's,
+	// every move of our patch onto newer upstream code threw all the files
+	// away, though nothing that makes them had changed, and the next
+	// sessions worked every shader out again on the render thread (2.8 s
+	// for 378 shaders on 2026-11-23). What tells a build whose patching
+	// differs is DXIL_PATCH_REVISION there. The strings are as v12.3 hashed
+	// them, with their terminators, so its files stay good.
+	static const char dxil_cache_version[] = "1.3.3.33";
+	static const char dxil_cache_company[] = "Built by Unknown @ d7e3795a-dirty";
+	uint32_t dxil_hash = crc32c_hw(hash, dxil_cache_version, sizeof(dxil_cache_version));
+	dxil_hash = crc32c_hw(dxil_hash, dxil_cache_company, sizeof(dxil_cache_company));
 	// The cached patched shaders came out of this build's disassembler,
 	// assembler and patching code, which another build may change. The
 	// company string names the commit:
@@ -3216,6 +3232,7 @@ static void ParseShaderRegexSections()
 		LogInfo("[%S]\n", section_id->c_str());
 
 		hash = hash_ini_section(hash, section_id);
+		dxil_hash = hash_ini_section(dxil_hash, section_id);	// v13.1, see above
 
 		// namespaced sections may have a dot in the namespace, so we
 		// only split the string after the namespace text
@@ -3334,6 +3351,7 @@ static void ParseShaderRegexSections()
 	// Copy pointers to each of the groups to a vector so we can look them
 	// up directly without iterating over the map:
 	shader_regex_hash = hash;
+	shader_regex_dxil_cache_hash = dxil_hash;	// v13.1, see the top of this function
 	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);
 	for (j = shader_regex_groups.begin(); j != shader_regex_groups.end(); j++)
 		shader_regex_group_index.push_back(&j->second);
@@ -5235,6 +5253,8 @@ void LoadConfigFile()
 		enable_lock_dependency_checks();
 
 	wcsrchr(logFilename, L'\\')[1] = 0;
+	// local change 2026-12-05 (v16.4): before init, which says it in the log's head; see profiling.h
+	Profiling::Spike::light = GetIniBool(L"Logging", L"spike_log_light", false, NULL);
 	Profiling::Spike::init(GetIniFloat(L"Logging", L"spike_log_threshold", 0, NULL),
 			GetIniFloat(L"Logging", L"spike_log_relative", 0, NULL),
 			GetIniBool(L"Logging", L"spike_log_command_detail", false, NULL), logFilename);
@@ -5350,8 +5370,26 @@ void LoadConfigFile()
 	G->dx12_evict_idle = GetIniBool(L"Rendering", L"dx12_evict_idle", true, NULL);
 	G->dx12_evict_idle_seconds = max(0, GetIniInt(L"Rendering", L"dx12_evict_idle_seconds", 10, NULL));
 	G->dx12_evict_budget_percent = min(max(0, GetIniInt(L"Rendering", L"dx12_evict_budget_percent", 75, NULL)), 1000);
-	// 2 defers every upload, for testing the deferred path where uploads read fast
-	G->dx12_defer_upload_hash = min(max(0, GetIniInt(L"Rendering", L"dx12_defer_upload_hash", 1, NULL)), 2);
+	// 2 defers every upload, for testing the deferred path where uploads read fast.
+	// Local change 2026-11-20 (not upstream): 2 is this build's default. On the PC
+	// it was made for the game's render thread reads upload memory at only
+	// ~0.2-0.3 GB/s, so the 0.5 ms a frame that 1 spends hashing at record time
+	// gets little done, while the readback copies are hashed on several threads at
+	// a present. dx12_defer_upload_hash = 1 in d3dx.ini brings PR #9's way back.
+	G->dx12_defer_upload_hash = min(max(0, GetIniInt(L"Rendering", L"dx12_defer_upload_hash", 2, NULL)), 2);
+	// local change 2026-11-23 (v13.3, not upstream), see PatchJobs in dx12/DxilPatch.cpp
+	DxilSetBackground(GetIniBool(L"Rendering", L"dx12_shader_regex_background", true, NULL));
+	// local change 2026-11-23 (v13.5): see Dx12PooledHeap in dx12/ResourceTracker.h
+	Dx12SetHeapPool(GetIniBool(L"Rendering", L"dx12_pool_upload_heaps", true, NULL));
+	// local change 2026-12-05 (v16.5): see Dx12SetTricks in dx12/Dx12Common.h
+	{
+		wchar_t tricks[128], trial[32], task[64];
+
+		GetIniString(L"Rendering", L"dx12_trick", L"", tricks, ARRAYSIZE(tricks));
+		GetIniString(L"Rendering", L"dx12_trial", L"", trial, ARRAYSIZE(trial));
+		GetIniString(L"Rendering", L"dx12_mmcss_task", L"Games", task, ARRAYSIZE(task));
+		Dx12SetTricks(tricks, trial, GetIniInt(L"Rendering", L"dx12_trial_seconds", 300, NULL), task);
+	}
 
 	G->dhash_mip_size = GetIniInt(L"Rendering", L"dhash_mip_size", 256, NULL);
 	G->dhash_allow_rehash = GetIniBool(L"Rendering", L"dhash_allow_rehash", false, NULL);

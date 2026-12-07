@@ -1,5 +1,6 @@
 #include "Dx12DescriptorHeap.h"
 
+#include <intrin.h>
 #include <iterator>
 #include <vector>
 
@@ -12,8 +13,7 @@ void *Dx12DescriptorHeap::sVtbl;
 
 #ifdef _WIN64
 
-SIZE_T dx12_heap_cpu_base[1 << DX12_HEAP_INDEX_BITS];
-SIZE_T dx12_heap_mirror_base[1 << DX12_HEAP_INDEX_BITS];
+Dx12HeapEntry dx12_heap_entries[1 << DX12_HEAP_INDEX_BITS];	// v11.6, was dx12_heap_cpu_base (v11.15: and dx12_heap_mirror_base)
 Dx12DescriptorHeap *dx12_heap_proxies[1 << DX12_HEAP_INDEX_BITS];
 
 static SRWLOCK heap_index_lock = SRWLOCK_INIT;
@@ -28,11 +28,11 @@ static int alloc_heap_index(SIZE_T cpu_base)
 	if (!free_heap_indices.empty()) {
 		index = free_heap_indices.back();
 		free_heap_indices.pop_back();
-	} else if (next_heap_index < (int)ARRAYSIZE(dx12_heap_cpu_base)) {
+	} else if (next_heap_index < (int)ARRAYSIZE(dx12_heap_entries)) {
 		index = next_heap_index++;
 	}
 	if (index >= 0)
-		dx12_heap_cpu_base[index] = cpu_base;
+		dx12_heap_entries[index].cpu_base = cpu_base;
 	ReleaseSRWLockExclusive(&heap_index_lock);
 
 	return index;
@@ -41,8 +41,8 @@ static int alloc_heap_index(SIZE_T cpu_base)
 static void free_heap_index(int index)
 {
 	AcquireSRWLockExclusive(&heap_index_lock);
-	dx12_heap_cpu_base[index] = 0;
-	dx12_heap_mirror_base[index] = 0;
+	dx12_heap_entries[index].cpu_base = 0;
+	dx12_heap_entries[index].mirror_base = 0;	// v11.15
 	free_heap_indices.push_back(index);
 	ReleaseSRWLockExclusive(&heap_index_lock);
 }
@@ -193,6 +193,12 @@ Dx12DescriptorHeap::Dx12DescriptorHeap(Dx12Device *device, ID3D12DescriptorHeap 
 	mType = desc.Type;
 	mCount = desc.NumDescriptors - mReserve;
 	mIncrement = mDevice->mOrig->GetDescriptorHandleIncrementSize(desc.Type);
+	mIncrementShift = 0xFF;
+	if (mIncrement && !(mIncrement & (mIncrement - 1))) {
+		unsigned long bit;
+		_BitScanForward(&bit, mIncrement);
+		mIncrementShift = (UINT8)bit;
+	}
 	if (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
 		mGpuStart = mOrig->GetGPUDescriptorHandleForHeapStart().ptr;
 
@@ -216,6 +222,12 @@ Dx12DescriptorHeap::Dx12DescriptorHeap(Dx12Device *device, ID3D12DescriptorHeap 
 
 	if (mType != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
 		mSlots = (Dx12DescriptorSlot*)calloc(mCount, sizeof(Dx12DescriptorSlot));
+	// v11.6: the heap's entry, slots last, see Dx12HeapEntry
+	dx12_heap_entries[mIndex].count = mCount;
+	dx12_heap_entries[mIndex].increment = (UINT16)mIncrement;
+	dx12_heap_entries[mIndex].shift = mIncrementShift;
+	_WriteBarrier();
+	dx12_heap_entries[mIndex].slots = mSlots;
 	dx12_heap_proxies[mIndex] = this;
 
 	// Without a reserve the copy is made in a heap of ours, and from the
@@ -224,7 +236,7 @@ Dx12DescriptorHeap::Dx12DescriptorHeap(Dx12Device *device, ID3D12DescriptorHeap 
 		desc.NumDescriptors = mCount;
 		desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 		if (SUCCEEDED(mDevice->mOrig->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&mMirror))))
-			dx12_heap_mirror_base[mIndex] = mMirror->GetCPUDescriptorHandleForHeapStart().ptr;
+			dx12_heap_entries[mIndex].mirror_base = mMirror->GetCPUDescriptorHandleForHeapStart().ptr;	// v11.15
 		else
 			mReserve = 0;
 	}
@@ -236,6 +248,12 @@ Dx12DescriptorHeap::~Dx12DescriptorHeap()
 #ifdef _WIN64
 	if (mIndex >= 0) {
 		dx12_heap_proxies[mIndex] = NULL;
+		// v11.6: slots first, see Dx12HeapEntry
+		dx12_heap_entries[mIndex].slots = NULL;
+		_WriteBarrier();
+		dx12_heap_entries[mIndex].increment = 0;
+		dx12_heap_entries[mIndex].count = 0;
+		dx12_heap_entries[mIndex].shift = 0;
 		free_heap_index(mIndex);
 	}
 #endif

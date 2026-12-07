@@ -1,3 +1,5 @@
+// local change 2026-12-05 (v17): every test of the spike log's threshold in this file is hot()
+// (= threshold && !light, profiling.h): with [Logging] spike_log_light nothing here runs.
 #include "VkGpuTiming.h"
 
 #include <deque>
@@ -376,7 +378,7 @@ void VkGpuTimingDevice(VkDevice device, VkPhysicalDevice physical_device, const 
 			LARGE_INTEGER frequency;
 			QueryPerformanceFrequency(&frequency);
 			qpc_frequency = frequency.QuadPart;
-			if (!api.GetCalibratedTimestamps && Profiling::Spike::threshold)
+			if (!api.GetCalibratedTimestamps && Profiling::Spike::hot())
 				VkLogInfo("No calibrated timestamps: the spike log has no time a Vulkan queue waited for the CPU\n");
 		}
 	}
@@ -419,7 +421,7 @@ const VkSubmitInfo* VkGpuTimingSubmit(VkQueue queue, uint32_t count, const VkSub
 	uint32_t i, j;
 	size_t cmds = 0;
 
-	if (!Profiling::Spike::threshold || !count)
+	if (!Profiling::Spike::hot() || !count)
 		return submits;
 
 	AcquireSRWLockExclusive(&timing_lock);
@@ -479,7 +481,7 @@ const VkSubmitInfo2* VkGpuTimingSubmit2(VkQueue queue, uint32_t count, const VkS
 	uint32_t i, j;
 	size_t cmds = 0;
 
-	if (!Profiling::Spike::threshold || !count)
+	if (!Profiling::Spike::hot() || !count)
 		return submits;
 
 	AcquireSRWLockExclusive(&timing_lock);

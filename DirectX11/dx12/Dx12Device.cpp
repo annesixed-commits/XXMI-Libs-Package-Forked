@@ -363,13 +363,31 @@ static void mirror_descriptors(ID3D12Device *device, UINT dest_range_count, cons
 }
 #endif
 
+#ifdef _WIN64
+// local change 2026-11-21 (v11.4): the handles of a call with more ranges than
+// fit on CopyDescriptors' stack, in a buffer each thread keeps, so that the
+// usual call has no std::vector to set up and tear down. CPU samples 4-7: the
+// function's entry (the vector's construction, at the bottom of a 1.7 KB
+// frame) took 0.22-0.95% of the render thread, the second biggest line of the
+// loader.
+static __declspec(noinline) D3D12_CPU_DESCRIPTOR_HANDLE* large_handles(size_t count)
+{
+	static thread_local std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> buffer;
+
+	if (buffer.size() < count)
+		buffer.resize(count);
+	return buffer.data();
+}
+#endif
+
 void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *pDestDescriptorRangeStarts, const UINT *pDestDescriptorRangeSizes, UINT NumSrcDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *pSrcDescriptorRangeStarts, const UINT *pSrcDescriptorRangeSizes, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType)
 {
 #ifdef _WIN64
 	// Engines call this per draw to fill their shader visible heap, so
-	// the usual sizes are translated on the stack.
-	D3D12_CPU_DESCRIPTOR_HANDLE stack[128], *handles = stack;
-	std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> large;
+	// the usual sizes are translated on the stack. v11.4: 48 handles (was
+	// 128) and no vector, for a smaller frame; more go to large_handles.
+	D3D12_CPU_DESCRIPTOR_HANDLE stack[48], *handles = stack;
+	Dx12ShadowCopy shadow;	// local change 2026-11-20 (v10.8), see DescriptorShadow.h
 	UINT i, mirrored = 0;
 
 	if (!pDestDescriptorRangeStarts || !pSrcDescriptorRangeStarts) {
@@ -378,15 +396,14 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges,
 		return;
 	}
 
-	if ((UINT64)NumDestDescriptorRanges + NumSrcDescriptorRanges > ARRAYSIZE(stack)) {
-		large.resize((size_t)NumDestDescriptorRanges + NumSrcDescriptorRanges);
-		handles = large.data();
-	}
+	if ((UINT64)NumDestDescriptorRanges + NumSrcDescriptorRanges > ARRAYSIZE(stack))
+		handles = large_handles((size_t)NumDestDescriptorRanges + NumSrcDescriptorRanges);
 
+	// v10.8: the records of the sources are fetched here and copied once
+	// the driver has copied the descriptors, which hides the wait for them
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
-		Dx12ShadowCopyDescriptors(NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
-			NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes);
+		Dx12ShadowCopyDescriptorsFetch(&shadow, NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes);
 	}
 
 	for (i = 0; i < NumDestDescriptorRanges; i++)
@@ -396,6 +413,12 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges,
 
 	mOrig->CopyDescriptors(NumDestDescriptorRanges, handles, pDestDescriptorRangeSizes,
 		NumSrcDescriptorRanges, handles + NumDestDescriptorRanges, pSrcDescriptorRangeSizes, DescriptorHeapsType);
+
+	{
+		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
+		Dx12ShadowCopyDescriptorsFinish(&shadow, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+			NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes);
+	}
 
 	// Once more for the destinations that have a mirror, which usually is
 	// all of them or none
@@ -432,12 +455,17 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptorsSimple(UINT NumDescriptors, D3
 void STDMETHODCALLTYPE Dx12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
+	bool recorded;
 
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
-		Dx12ShadowConstantBufferView(pDesc, DestDescriptor);
+		recorded = Dx12ShadowConstantBufferView(pDesc, DestDescriptor);
 	}
 	mOrig->CreateConstantBufferView(pDesc, Dx12OrigCpuHandle(DestDescriptor));
+	// local change 2026-11-22 (v11.16): not in the mirror where the record
+	// has it, see Dx12DescriptorHeap::mMirror
+	if (recorded)
+		return;
 	Profiling::Spike::SampledScope spike_mirror(Profiling::Spike::DX12_MIRROR);
 	if (Dx12MirrorCpuHandle(DestDescriptor, &mirror))
 		mOrig->CreateConstantBufferView(pDesc, mirror);
@@ -483,30 +511,87 @@ void STDMETHODCALLTYPE Dx12Device::CreateDepthStencilView(ID3D12Resource *pResou
 	mOrig->CreateDepthStencilView(pResource, pDesc, Dx12OrigCpuHandle(DestDescriptor));
 }
 
+// local change 2026-11-23 (v13.4, diagnostic): the two CreateHeap methods,
+// which were among the generated forwards, are here to be counted, see
+// Dx12NoteHeap.
+// v13.5: and an upload heap of the game's is kept when the game lets go of it
+// and handed back here, see Dx12PooledHeap. A heap that is handed back was not
+// made: it is in the pool's count, not in Dx12NoteHeap's.
+// local change 2026-12-01 (v15.0): upstream 79f9539a removed his background mod
+// loading, with it his own CreateHeap / CreateHeap1 and the note_resource_creation
+// lines v14.0 kept next to ours, and put the two back among the generated
+// forwards. tools/gen_dx12_proxies.py lists them by hand again (ours), so
+// generated/Dx12Device.fwd.inl has no forward of them.
+HRESULT STDMETHODCALLTYPE Dx12Device::CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppvHeap)
+{
+	LONG64 began = Dx12AllocClock();
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateHeap");	// v16.4: for the spike log (a light category), the same in the methods below
+	HRESULT hr;
+
+	if (Dx12PooledHeap(mOrig, pDesc, riid, ppvHeap))
+		return S_OK;
+	hr = mOrig->CreateHeap(pDesc, riid, ppvHeap);
+	if (SUCCEEDED(hr)) {
+		Dx12NoteHeap(pDesc, ppvHeap, began);
+		Dx12PoolHeap(mOrig, pDesc, ppvHeap);
+	}
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Dx12Device::CreateHeap1(const D3D12_HEAP_DESC *pDesc, ID3D12ProtectedResourceSession *pProtectedSession, REFIID riid, void **ppvHeap)
+{
+	LONG64 began = Dx12AllocClock();
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateHeap");	// v16.4
+	HRESULT hr;
+
+	// A heap for a protected session is not one to keep
+	if (!pProtectedSession && Dx12PooledHeap(mOrig, pDesc, riid, ppvHeap))
+		return S_OK;
+	hr = mOrig->CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap);
+	if (SUCCEEDED(hr)) {
+		Dx12NoteHeap(pDesc, ppvHeap, began);
+		if (!pProtectedSession)
+			Dx12PoolHeap(mOrig, pDesc, ppvHeap);
+	}
+	return hr;
+}
+
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialResourceState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riidResource, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateCommittedResource");	// v16.4
 	HRESULT hr = mOrig->CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_COMMITTED, pHeapProperties ? pHeapProperties->Type : (D3D12_HEAP_TYPE)0, pDesc, began);
 		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource1(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialResourceState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateCommittedResource");	// v16.4
 	HRESULT hr = mOrig->CreateCommittedResource1(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_COMMITTED, pHeapProperties ? pHeapProperties->Type : (D3D12_HEAP_TYPE)0, pDesc, began);
 		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource2(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialResourceState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateCommittedResource");	// v16.4
 	HRESULT hr = mOrig->CreateCommittedResource2(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_COMMITTED, pHeapProperties ? pHeapProperties->Type : (D3D12_HEAP_TYPE)0, (const D3D12_RESOURCE_DESC*)pDesc, began);
 		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
+	}
 	return hr;
 }
 
@@ -514,64 +599,95 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource2(const D3D12_HEAP_
 // state tracking does not follow.
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource3(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats, REFIID riidResource, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateCommittedResource");	// v16.4
 	HRESULT hr = mOrig->CreateCommittedResource3(pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_COMMITTED, pHeapProperties ? pHeapProperties->Type : (D3D12_HEAP_TYPE)0, (const D3D12_RESOURCE_DESC*)pDesc, began);
 		Dx12TrackResource(riidResource, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::committed);
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource(ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreatePlacedResource");	// v16.4
 	HRESULT hr = mOrig->CreatePlacedResource(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_PLACED, pHeap ? pHeap->GetDesc().Properties.Type : (D3D12_HEAP_TYPE)0, pDesc, began);
 		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed);
+		Dx12PoolPlaced(pHeap, ppvResource);	// v13.5
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource1(ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreatePlacedResource");	// v16.4
 	HRESULT hr = mOrig->CreatePlacedResource1(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_PLACED, pHeap ? pHeap->GetDesc().Properties.Type : (D3D12_HEAP_TYPE)0, (const D3D12_RESOURCE_DESC*)pDesc, began);
 		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed);
+		Dx12PoolPlaced(pHeap, ppvResource);	// v13.5
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource2(ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *pOptimizedClearValue, UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats, REFIID riid, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreatePlacedResource");	// v16.4
 	HRESULT hr = mOrig->CreatePlacedResource2(pHeap, HeapOffset, pDesc, InitialLayout, pOptimizedClearValue, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_PLACED, pHeap ? pHeap->GetDesc().Properties.Type : (D3D12_HEAP_TYPE)0, (const D3D12_RESOURCE_DESC*)pDesc, began);
 		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::placed);
+		Dx12PoolPlaced(pHeap, ppvResource);	// v13.5
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource(const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateReservedResource");	// v16.4
 	HRESULT hr = mOrig->CreateReservedResource(pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_RESERVED, (D3D12_HEAP_TYPE)0, pDesc, began);
 		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::none);
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource1(const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession, REFIID riid, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateReservedResource");	// v16.4
 	HRESULT hr = mOrig->CreateReservedResource1(pDesc, InitialState, pOptimizedClearValue, pProtectedSession, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_RESERVED, (D3D12_HEAP_TYPE)0, pDesc, began);
 		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::none);
+	}
 	return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource2(const D3D12_RESOURCE_DESC *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *pOptimizedClearValue, ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats, REFIID riid, void **ppvResource)
 {
+	LONG64 began = Dx12AllocClock();	// v13.4 (diagnostic), see Dx12NoteCreation
+	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_CREATE, L"the game's CreateReservedResource");	// v16.4
 	HRESULT hr = mOrig->CreateReservedResource2(pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
+		Dx12NoteCreation(DX12_ALLOC_RESERVED, (D3D12_HEAP_TYPE)0, pDesc, began);
 		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::none);
+	}
 	return hr;
 }
 
@@ -586,11 +702,16 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateRootSignature(UINT nodeMask, const v
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState)
 {
+	// local change 2026-12-05 (v16.3, diagnostic): the time in the call, for
+	// the report's frame times line (Dx12NotePipeline); the same in the two
+	// methods below
+	LONG64 began = Dx12AllocClock();
 	HRESULT hr;
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE_DRIVER, L"CreateGraphicsPipelineState");
 		hr = mOrig->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState);
 	}
+	Dx12NotePipeline(began);
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreateGraphicsPipelineState");
 	if (SUCCEEDED(hr))
@@ -600,11 +721,13 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateGraphicsPipelineState(const D3D12_GR
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState)
 {
+	LONG64 began = Dx12AllocClock();	// v16.3
 	HRESULT hr;
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE_DRIVER, L"CreateComputePipelineState");
 		hr = mOrig->CreateComputePipelineState(pDesc, riid, ppPipelineState);
 	}
+	Dx12NotePipeline(began);
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreateComputePipelineState");
 	if (SUCCEEDED(hr))
@@ -614,11 +737,13 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateComputePipelineState(const D3D12_COM
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid, void **ppPipelineState)
 {
+	LONG64 began = Dx12AllocClock();	// v16.3
 	HRESULT hr;
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE_DRIVER, L"CreatePipelineState");
 		hr = mOrig->CreatePipelineState(pDesc, riid, ppPipelineState);
 	}
+	Dx12NotePipeline(began);
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreatePipelineState");
 	if (SUCCEEDED(hr))
@@ -701,6 +826,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::Evict(UINT NumObjects, ID3D12Pageable *con
 		return mOrig->Evict(NumObjects, objects);
 	for (i = 0; i < NumObjects; i++) {
 		if (objects[i]) {
+			Dx12PoolEvicted(objects[i]);	// v13.5: if it is a kept heap, it is not handed back again
 			InterlockedIncrement(&dx12_memory.game_evictions);
 			if (Dx12GameEvict(objects[i], read_since, Dx12ShimFenceReached)) {
 				InterlockedIncrement(&dx12_memory.game_evictions_held);

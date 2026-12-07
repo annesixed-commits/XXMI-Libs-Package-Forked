@@ -1,3 +1,7 @@
+// local change 2026-12-05 (v17): every test of the spike log's threshold in this file is hot()
+// (= threshold && !light, profiling.h): with [Logging] spike_log_light nothing here runs.
+// local change 2026-12-06 (v18.0): a wait function on the code page of kernelbase's VirtualProtect is not hooked
+// (shares_page_with_virtual_protect: the hook library hangs the process writing a hook there).
 #include "WaitTiming.h"
 
 #include <atomic>
@@ -54,7 +58,7 @@ bool has_handle(const std::atomic<HANDLE> (&handles)[N], HANDLE handle)
 
 Kind classify(const HANDLE *handles, DWORD count, DWORD ms)
 {
-	if (in_wait || !Profiling::Spike::threshold || !ms)
+	if (in_wait || !Profiling::Spike::hot() || !ms)
 		return Kind::NONE;
 	for (DWORD i = 0; i < count; i++) {
 		if (has_handle(fence_events, handles[i]))
@@ -220,13 +224,35 @@ FunctionHook wait_hooks[] = {
 };
 std::atomic<bool> waits_hooked;
 
+// local change 2026-12-06 (v18.0). A WORKAROUND: remove it once the hook library checks the right address.
+// SafetyHook (upstream bc6fddba, v2.0.1) takes the execute right off the code page it writes a hook into while it
+// writes, and keeps it only when that page holds VirtualProtect (trap_threads, its os.windows.cpp). But it takes
+// &VirtualProtect, which in this DLL is kernel32's stub, not kernelbase's code that runs. A wait function on the page
+// of kernelbase's VirtualProtect (WaitForSingleObject on Windows 11 build 26200: both on page 0xc3000 of
+// kernelbase) therefore hung the process in the first install. VirtualProtect returned into a page it had just made
+// non-executable, and the library's fault handler let it fault again forever: the harness's spike-light check,
+// full half, 2026-12-06, one core busy for 35 minutes. Such a function is left unhooked. WaitForSingleObject only
+// jumps to WaitForSingleObjectEx, whose hook times its waits anyway. The window is generous on both sides: up to
+// 32 bytes of the hook, and 0x100 bytes of VirtualProtect's own code, past the return from its system call.
+bool shares_page_with_virtual_protect(const void *target)
+{
+	const UINT_PTR page = 0x1000;
+	UINT_PTR vp = (UINT_PTR)FindExport(kernelbase, "VirtualProtect");
+	UINT_PTR from = (UINT_PTR)target & ~(page - 1);
+	UINT_PTR to = ((UINT_PTR)target + 32 + page - 1) & ~(page - 1);
+	UINT_PTR vp_from = vp & ~(page - 1);
+	UINT_PTR vp_to = (vp + 0x100 + page - 1) & ~(page - 1);
+
+	return vp && from < vp_to && vp_from < to;
+}
+
 typedef HRESULT (STDMETHODCALLTYPE *SetEventOnCompletionFn)(ID3D12Fence *fence, UINT64 value, HANDLE event);
 SetEventOnCompletionFn orig_set_event_on_completion;
 
 HRESULT STDMETHODCALLTYPE hooked_set_event_on_completion(ID3D12Fence *fence, UINT64 value, HANDLE event)
 {
 	// 3DMigoto's own waits for the GPU have a category of their own
-	if (!Profiling::Spike::threshold || module_of(_ReturnAddress()) == this_module)
+	if (!Profiling::Spike::hot() || module_of(_ReturnAddress()) == this_module)
 		return orig_set_event_on_completion(fence, value, event);
 	if (event) {
 		WaitTimingAddFenceEvent(event);
@@ -264,6 +290,11 @@ void WaitTimingInstall()
 	HookLockGuard lock;
 	for (FunctionHook &hook : wait_hooks) {
 		void *target = FindExport(kernelbase, hook.name);
+		if (target && shares_page_with_virtual_protect(target)) {
+			LogInfo("Spike log: %s is not hooked: it shares a code page with VirtualProtect, which the hook library "
+				"cannot write a hook into (local change v18.0, WaitTiming.cpp)\n", hook.name);
+			continue;
+		}
 		if (!target || !CreateFunctionHook(&hook, target))
 			LogInfo("Spike log: could not hook %s, its waits are not timed\n", hook.name);
 	}
@@ -275,7 +306,7 @@ void WaitTimingHookFences(ID3D12Device *device)
 {
 	ID3D12Fence *fence = NULL;
 
-	if (!Profiling::Spike::threshold || fences_hooked.load())
+	if (!Profiling::Spike::hot() || fences_hooked.load())
 		return;
 	if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
 		return;
@@ -293,13 +324,13 @@ void WaitTimingHookFences(ID3D12Device *device)
 
 void WaitTimingAddFenceEvent(HANDLE event)
 {
-	if (event && Profiling::Spike::threshold)
+	if (event && Profiling::Spike::hot())
 		add_handle(fence_events, fence_events_next, event);
 }
 
 void WaitTimingAddFrameLatencyObject(HANDLE object)
 {
-	if (object && Profiling::Spike::threshold)
+	if (object && Profiling::Spike::hot())
 		add_handle(latency_objects, latency_objects_next, object);
 }
 
@@ -307,7 +338,7 @@ INT64 WaitTimingBeginFenceWait()
 {
 	LARGE_INTEGER start;
 
-	if (!Profiling::Spike::threshold || in_wait)
+	if (!Profiling::Spike::hot() || in_wait)
 		return 0;
 	in_wait = true;
 	QueryPerformanceCounter(&start);

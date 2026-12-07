@@ -128,7 +128,8 @@ struct ShimResource {
 	UINT64 foreign_va;
 	// Where a vertex or index buffer of the game a draw had bound is. A copy
 	// from it made on our list, which is executed before the game's lists,
-	// finds what the game left there the frame before, see copy_buffer.
+	// finds what the game left there the frame before, see copy_buffer (not
+	// one with skin_va, below: the game left nothing there).
 	UINT64 game_va;
 
 	// Buffers whose contents come from the CPU and are only used where
@@ -209,7 +210,11 @@ struct ShimResource {
 	// Not 0 for a vertex buffer that stands for vertices DrawPath had
 	// skinned for a mod, which are in a buffer only it knows: the buffer
 	// of the game they take the place of. A copy of such a buffer stands
-	// for the same, see copy_buffer.
+	// for the same, see copy_buffer. local change 2026-12-05 (v17.1,
+	// ticket F): the copy holds those of the last frame that is done, and
+	// a buffer bound as an unordered access view that the shader of a
+	// draw or dispatch uses stands for them no longer, as what a mod's
+	// shader wrote there is its own (bind_tables in ShimPipeline.cpp).
 	UINT64 skin_va;
 
 	// The views made of the resource, for ShimRenameResource to make them

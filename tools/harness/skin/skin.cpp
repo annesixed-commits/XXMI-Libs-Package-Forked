@@ -7,7 +7,7 @@
 // skinned there: the game mesh is a small square on the left, the mod's a
 // wide bar on the right.
 //
-// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone [rtss]] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings]
+// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone [rtss]] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [rotate] [wobble] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings] [links=N]
 // Prints what is drawn where the game's and the mod's meshes go. Exits with 1
 // when D3D12 fails, an argument is unknown or a lifetime case goes wrong.
 // queuelife: before that, does what RTSS did to ZZZ: holds a queue by an
@@ -20,12 +20,24 @@
 // the presenting queue after it, and the first queue is replaced by the queue
 // of the recreated swap chain (check.sh looks for that in the log).
 // devicelife: the same with the device, before the one the frames use is made.
+// links=N: from frame 10 on, every N frames a pipeline with a vertex shader of
+// a new hash is made and never drawn, as a game makes them while it loads: the
+// shim links each to the [ShaderRegex] sections at the present after. What it
+// learned of the meshes a mod is for (an older mod: no ...Blend) has to hold
+// through that.
 // second: another game mesh above the square, of as many vertices but with
 // weights and indices of its own, which no mod is for.
 // others=N: that mesh skinned and drawn N more times, each to a buffer of its
 // own; prints the time recording and executing a frame took.
 // second_at=N: the second mesh only from frame N on.
 // drawfirst: each frame draws what the frame before skinned, then skins.
+// rotate (local, v17.1): the square is skinned to two buffers in turn, one on
+// even frames and one on odd frames, and drawn from the one just skinned (with
+// drawfirst from the one the frame before skinned), as a game does that keeps
+// the skinned vertices of the frame before.
+// wobble (local, v17.1): bone 0 moves what it skins by 0.01 in x in every
+// frame but the one before the last, so that what that one frame skinned can
+// be told from what any other did.
 // unhashed: the weights are copied into their buffers from other GPU
 // buffers, so nothing could hash what is in them.
 // reuse_at=N: until frame N the buffer the square is skinned to has the second
@@ -55,6 +67,7 @@
 #include "../common/window.h"
 #include <d3d12.h>
 #include <d3d11on12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +76,7 @@
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
 
 #define CHECK(x) do { HRESULT hr__ = (x); if (FAILED(hr__)) { printf("FAILED %s = 0x%08x at line %d\n", #x, (unsigned)hr__, __LINE__); fflush(stdout); ExitProcess(1); } } while (0)
@@ -191,6 +205,26 @@ static ID3D12Resource* upload_unhashed(ID3D12GraphicsCommandList *list, std::vec
 }
 
 static bool signature_1_1;
+static UINT links_every;
+
+// links=N: a pipeline of desc with a vertex shader that number makes new, and no
+// pixel shader. Left alive and never drawn.
+static void make_linked_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, UINT number)
+{
+	char source[128];
+	ID3DBlob *code = NULL, *errors = NULL;
+	ID3D12PipelineState *pso;
+
+	sprintf_s(source, "float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, %u.0); }", number);
+	if (FAILED(D3DCompile(source, strlen(source), NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &code, &errors))) {
+		printf("links: FAILED to compile: %s\n", errors ? (const char*)errors->GetBufferPointer() : "?");
+		ExitProcess(1);
+	}
+	desc.VS = { code->GetBufferPointer(), code->GetBufferSize() };
+	desc.PS = {};
+	CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
+	code->Release();
+}
 
 static ID3D12RootSignature* root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc)
 {
@@ -333,6 +367,7 @@ int main(int argc, char **argv)
 	bool load_dll = true, deform = false, queue_life = false, queue_gone = false, rtss = false, device_life = false, second = false;
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	bool draw_first = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
+	bool rotate = false, wobble = false;
 	const char *dump = NULL;
 	HMODULE dll = NULL;
 
@@ -349,6 +384,8 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "others=", 7)) others = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "second_at=", 10)) second_at = atoi(argv[a] + 10);
 		else if (!strcmp(argv[a], "drawfirst")) draw_first = true;
+		else if (!strcmp(argv[a], "rotate")) rotate = true;
+		else if (!strcmp(argv[a], "wobble")) wobble = true;
 		else if (!strcmp(argv[a], "unhashed")) unhashed = true;
 		else if (!strncmp(argv[a], "reuse_at=", 9)) reuse_at = atoi(argv[a] + 9);
 		else if (!strncmp(argv[a], "replace_at=", 11)) replace_at = atoi(argv[a] + 11);
@@ -361,6 +398,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "bindings")) bindings = place_vector = true;
 		else if (!strcmp(argv[a], "rigid")) rigid = true;
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
+		else if (!strncmp(argv[a], "links=", 6)) links_every = atoi(argv[a] + 6);
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
@@ -675,12 +713,25 @@ int main(int argc, char **argv)
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
 	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
 	ID3D12Resource *bone_buffer = upload(list, &staging, bones, sizeof(bones), read);
+	// wobble: the bones at rest and moved, one of them copied over the bone buffer
+	// each frame. Bone 0's translation in x is element 3 (bone 1's in y, above, is 16 + 7).
+	float bones_moved[2 * 4 * 4];
+	memcpy(bones_moved, bones, sizeof(bones));
+	bones_moved[3] = 0.01f;
+	ID3D12Resource *bone_rest = NULL, *bone_moved = NULL;
+	if (wobble) {
+		bone_rest = upload(list, &staging, bones, sizeof(bones), D3D12_RESOURCE_STATE_COPY_SOURCE);
+		bone_moved = upload(list, &staging, bones_moved, sizeof(bones_moved), D3D12_RESOURCE_STATE_COPY_SOURCE);
+	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
 	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
 	if (reupload_at)
 		index_gpu = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_COPY_SOURCE);
 	ID3D12Resource *skinned = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
 		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
+	// rotate: the buffer the square is skinned to on odd frames
+	ID3D12Resource *skinned_b = rotate ? create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
+		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true) : NULL;
 	ID3D12Resource *vertex_buffer2 = NULL, *weight_buffer2 = NULL, *index_buffer2 = NULL;
 	std::vector<ID3D12Resource*> skinned2;
 	if (second || reuse_at || replace_at) {
@@ -756,6 +807,10 @@ int main(int argc, char **argv)
 		output_uav.Buffer.NumElements = count;
 		device->CreateUnorderedAccessView(output, NULL, &output_uav, { cpu.ptr + (at + 3) * view_size });
 	};
+	// rotate: the table of the dispatch that skins the square to its second buffer
+	D3D12_GPU_DESCRIPTOR_HANDLE table_b = { table.ptr + 1016 * view_size };
+	if (rotate)
+		write_table(1016, vertex_buffer, weight_buffer, GAME_VERTICES, skinned_b);
 	// replace_at: the mesh of 320 vertices, the heap the two placed buffers
 	// share their address in and the second mesh's buffer of its own
 	const UINT REPLACE_VERTICES = 320;
@@ -821,6 +876,8 @@ int main(int argc, char **argv)
 			DispatchMessageW(&message);
 		}
 		wait_for(frame_fences[back]);
+		if (links_every && f >= 10 && !((f - 10) % links_every))
+			make_linked_pipeline(draw_pso_desc, f + 2);
 		if (replace_at && f == replace_at) {
 			wait_for(signal());
 			placed->Release();
@@ -828,6 +885,10 @@ int main(int argc, char **argv)
 			write_table(1008, vertex_buffer3, weight_buffer3, REPLACE_VERTICES, placed);
 		}
 		D3D12_VERTEX_BUFFER_VIEW vb_square = vb_view;
+		// rotate: the buffer the square is skinned to in this frame, and the one of the frame before
+		ID3D12Resource *skin_to = rotate && (f & 1) ? skinned_b : skinned;
+		ID3D12Resource *skinned_before = rotate && !(f & 1) ? skinned_b : skinned;
+		vb_square.BufferLocation = (draw_first ? skinned_before : skin_to)->GetGPUVirtualAddress();
 		if (fault_at && f == fault_at) {
 			wait_for(signal());
 			ID3D12Resource *gone = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
@@ -849,6 +910,11 @@ int main(int argc, char **argv)
 			list->CopyBufferRegion(vertex_buffer, 0, staging[0], 0, vertices.size() * sizeof(Vertex));
 			transition(list, vertex_buffer, D3D12_RESOURCE_STATE_COPY_DEST, read);
 		}
+		if (wobble) {
+			transition(list, bone_buffer, read, D3D12_RESOURCE_STATE_COPY_DEST);
+			list->CopyBufferRegion(bone_buffer, 0, f + 2 == frame_count ? bone_rest : bone_moved, 0, sizeof(bones));
+			transition(list, bone_buffer, D3D12_RESOURCE_STATE_COPY_DEST, read);
+		}
 		if (reupload_at && (f == reupload_at || f == 2 * reupload_at)) {
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
 			list->CopyBufferRegion(index_buffer, 0, f == reupload_at ? index_gpu : index_staging, 0, indices.size() * sizeof(UINT));
@@ -857,13 +923,13 @@ int main(int argc, char **argv)
 		UINT meshes2 = f >= second_at ? (UINT)skinned2.size() : 0;
 		auto skin_meshes = [&]() {
 			list->SetDescriptorHeaps(1, &gpu_heap);
-			transition(list, skinned, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			transition(list, skin_to, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			list->SetComputeRootSignature(skin_signature);
 			list->SetPipelineState(skin_pso);
 			list->SetComputeRoot32BitConstant(0, GAME_VERTICES, 0);
-			list->SetComputeRootDescriptorTable(1, f < reuse_at ? table_reuse : table);
+			list->SetComputeRootDescriptorTable(1, skin_to == skinned_b ? table_b : f < reuse_at ? table_reuse : table);
 			list->Dispatch((GAME_VERTICES + 63) / 64, 1, 1);
-			transition(list, skinned, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			transition(list, skin_to, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			if (replace_at) {
 				transition(list, replace_output, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 				list->SetComputeRoot32BitConstant(0, replace_count, 0);

@@ -455,6 +455,11 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 		const ShimView *view = ShimViewOf(uavs[uav_slot]);
 		if (!view)
 			continue;
+		// local change 2026-12-05 (v17.1, ticket F): what the shader
+		// writes there is no longer the vertices skinned for a mod that a
+		// copy of them stood for, and a draw with the buffer is to get it
+		// rather than those (apply_overrides in DrawPath.cpp)
+		view->resource->skin_va = 0;
 		bool retry = false;
 		if (Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, UINT_MAX, &retry))
 			uav_views[uav_slot] = view;

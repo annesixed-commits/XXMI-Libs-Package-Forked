@@ -811,7 +811,7 @@ struct Globals
 		dx12_evict_idle(true),
 		dx12_evict_idle_seconds(10),
 		dx12_evict_budget_percent(75),
-		dx12_defer_upload_hash(1),
+		dx12_defer_upload_hash(2),	// local change 2026-11-20: this build's default, see IniHandler.cpp
 		vk_dump_hashes(false),
 		vk_buffers_first(false),
 		vk_cache_patched_shaders(true),

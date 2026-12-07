@@ -283,8 +283,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			if (lists[i] == ppCommandLists[i])
 				continue;
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
-			for (const Dx12Transition &transition : proxy->mTransitions)
-				Dx12ApplyTransition(transition.resource, transition.subresource, transition.state, mCopyQueue);
+			// v11.2: all of the list's at once, see Dx12ApplyTransitions (v16: in his loop; v17: under his scope)
+			Dx12ApplyTransitions(proxy->mTransitions.data(), proxy->mTransitions.size(), mCopyQueue);
 		}
 	}
 	locked = buffer_writes || !texture_uploads.empty();

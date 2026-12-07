@@ -17,6 +17,7 @@ cases="0||bar low
 3||square
 4||square
 5||bar low
+5|links=1|bar low
 6||bar low
 7|second|bar low second
 8|drawfirst|low
@@ -37,9 +38,23 @@ cases="0||bar low
 20|rigid|rigid
 21|unusedblend||
 22||bar low
-23||bar low"
+23||bar low
+24||moved
+24|drawfirst|moved
+24|wobble|moved
+24|rotate wobble|moved
+24|drawfirst rotate wobble|moved
+25||moved
+25|rotate wobble|moved"
+# Mode 5 with links=1 has a new vertex shader linked at every present from frame
+# 10 on, as while a game loads: the older mod's mesh has to stay the mod's
+# through those. Its skinned buffer is always the same one, which keeps the hash
+# it was given, so this does not show what a game's rotating skinned buffers
+# make of skinning starting over at each link (v11.13).
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
-# game's buffer holds; the copy has to stay within that buffer.
+# game's buffer holds. Up to v17.0 the copy read that buffer and had to stay
+# within it; since v17.1 it reads the mod's own skinned vertices of the frame
+# before (see mode 24), and the draw is given this frame's by the copy's mark.
 # Mode 13's shaders read registers the game's root signature has nothing for:
 # drawn with the game's they are orange, and magenta if what they read is wrong.
 # With place the game's draws read a root constant buffer, which has to be set
@@ -52,6 +67,24 @@ cases="0||bar low
 # Mode 9's weights are copied from GPU buffers whose data has a hash, which a
 # copy carries since the D3D12 shim follows them, so the square is the mod's;
 # the second mesh, of as many vertices, must stay the game's.
+# Mode 24 (v17.1's 22; v18.0 renumbered our two modes, the dev's v2.1.0 has a
+# 22 and a 23 of its own, above) is a physics mod (ticket F) that copies its skinned vertices at the
+# ...IB draw for its compute shader, which our list runs before the game's
+# skins: the copies have to get the mod's vertices of an earlier frame (none
+# in the first frame) and not the game's unwritten buffer, or the bar is drawn
+# off the row looked at (count / data / stride wrong), or not at all when the
+# copies hold zeros. Without wobble every frame is the same, so nothing says
+# how old the copy is. With wobble the bone is at rest in one frame only, the
+# one before the last: only the vertices that frame skinned pass. With rotate
+# the game skins to two buffers in turn, as ZZZ does, and those vertices are
+# under the other address than the draw's. drawfirst draws what the frame
+# before skinned, where the copy is of the buffer the draw itself is given.
+# Mode 25 draws the buffer the compute shader wrote by reference: the draw has
+# to get that and not the skinned vertices it was a copy of.
+# The report counts those copies in a line of its own, which like its other
+# counts comes every 300 frames: one run of mode 24 with rotate wobble for 330
+# frames, after the cases, asks for that line and that nearly all of its
+# copies came from the mesh's other buffer.
 
 spots() {
 	# skin.exe output -> the names of the spots drawn
@@ -85,6 +118,17 @@ run_case() {
 while IFS='|' read -r mode args want colour; do
 	run_case "$mode" "$args" "$want" "$colour"
 done <<< "$cases"
+
+# v17.1 (ticket F): the report's count of the copies, see the comment on mode 24
+out=$(bash try.sh 24 330 "rotate wobble" 2>&1); status=$?
+counted=$(grep -a "Skinning: [1-9][0-9]* copies that mods made" run/dx12_report.txt | head -1 | sed 's/^ *Skinning: //')
+other=$(echo "$counted" | sed -n 's/.*(\([0-9]*\) of them from the other buffer.*/\1/p')
+if [ $status = 0 ] && [ "$(echo "$out" | spots)" = moved ] && [ -n "$other" ] && [ "$other" -ge 500 ] 	&& ! echo "$out" | grep -q "failed to close\|debug layer error\|debug layer corruption"; then
+	echo "mode 24 (rotate wobble, 330 frames): OK (moved; ${counted%%,*})"
+else
+	echo "mode 24 (rotate wobble, 330 frames): FAILED (exit $status), got [$(echo "$out" | spots)], the report: ${counted:-no line of copies}"
+	ok=0
+fi
 
 rm -rf run/Mods/skin
 for life in queuelife queuegone "queuegone rtss" devicelife; do

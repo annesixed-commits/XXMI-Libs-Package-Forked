@@ -18,6 +18,13 @@
 # mode 15: mode 13 with a null SRV saved and rebound at t0; requires skin.exe bindings
 # mode 22: numbered overrides with explicit DX12 skinning roles
 # mode 23: consecutive numbered overrides with legacy resize and binding commands
+# mode 24: mode 0 whose ...IB draw is made with what its compute shader made of copies of the game's vb0, the
+#          skinned vertices, in the order of an RZMenu "pendant" physics mod (ticket F): the shader moves the
+#          bar only if the copies hold the mod's vertices as skinned with the bone at rest (where its file has
+#          them). With skin.exe wobble the bone is at rest in one frame only, the one before the last: only a
+#          copy of what that frame skinned passes, with rotate from the other buffer the game skins to
+#          (v17.1 named these two 22 and 23; v18.0 renumbered them, the dev's v2.1.0 has a 22 and a 23 of its own)
+# mode 25: mode 24 that copies vb0 straight to its compute shader's UAV and draws that buffer by reference
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 os.makedirs(out, exist_ok=True)
@@ -107,7 +114,7 @@ filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
-      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',
+      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',
       V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
       count, (V + 63) // 64))
 
@@ -134,6 +141,61 @@ if mode == 12:
 type = Buffer
 stride = 40
 ''')
+
+if mode in (24, 25):
+    # The lines of RZMenu's pendant "Apply" CustomShader in their order (without its "Sim" shader and that one's
+    # state buffer and constant buffer, its once-a-frame gate, the RWBuffer type of its output resource and its
+    # motion vector copies), plus cs-t25 for the check: vb0 of the ...IB draw is kept by reference, copied in the
+    # CustomShader to a resource of the mod's, to t24 and (mode 24, from that resource) to u5, and what the
+    # compute shader made of u5 is drawn: a copy of it (24) or the buffer itself (25)
+    open(os.path.join(out, 'pendant.hlsl'), 'w').write('''struct Vertex { float3 position; float3 normal; float4 tangent; };
+StructuredBuffer<Vertex> Skinned : register(t24);
+StructuredBuffer<Vertex> Mod : register(t25);
+RWStructuredBuffer<Vertex> Output : register(u5);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+	uint i = id.x;
+	if (i >= %d) return;
+	uint skinned, output, skinned_stride, output_stride;
+	Skinned.GetDimensions(skinned, skinned_stride);
+	Output.GetDimensions(output, output_stride);
+	Vertex v = Output[i];
+	// Off the row the harness looks at when what the copies hold is not the mod's vertices as skinned
+	if (skinned < %d || output < %d || skinned_stride != 40 || output_stride != 40)
+		v.position.y += 0.6;
+	else if (any(abs(Skinned[i].position - Mod[i].position) > 0.0001))
+		v.position.y += 0.3;
+	else if (any(abs(v.position - Mod[i].position) > 0.0001))
+		v.position.y -= 0.6;
+	v.position.x += 0.4;
+	Output[i] = v;
+}
+''' % (V, V, V))
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read().replace('ib = ResourceSkinIB\ndrawindexed', '''ib = ResourceSkinIB
+ResourceGameVb0 = ref vb0
+run = CustomShaderPendantApply
+vb0 = ResourcePendantVB0
+drawindexed''')
+    open(path, 'w').write(ini + '''
+[CustomShaderPendantApply]
+cs = pendant.hlsl
+vb0 = ResourceGameVb0
+ResourcePendantVB0 = vb0
+cs-t24 = vb0
+cs-t25 = ResourceSkinPositionCheck
+cs-u5 = %s
+Dispatch = %d, 1, 1
+vb0 = null
+ResourcePendantVB0 = %s cs-u5
+
+[ResourcePendantVB0]
+
+[ResourceSkinPositionCheck]
+type = StructuredBuffer
+stride = 40
+filename = pos.buf
+''' % ('copy ResourcePendantVB0' if mode == 24 else 'copy vb0', (V + 63) // 64, 'copy' if mode == 24 else 'ref'))
 
 if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23):
     def crc32c(b):

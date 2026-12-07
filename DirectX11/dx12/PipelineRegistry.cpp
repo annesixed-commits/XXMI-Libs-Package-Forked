@@ -22,6 +22,33 @@ static std::vector<const Dx12ShaderInfo*> shader_list;
 static SRWLOCK pipeline_lock = SRWLOCK_INIT;
 static std::unordered_map<ID3D12PipelineState*, Dx12PipelineInfo*> pipelines;
 
+// Local change 2026-11-21 (v11.3, not upstream): counted up, with
+// pipeline_lock held exclusively, where a pipeline is registered or destroyed
+// at an address, for each thread's cache of Dx12FindPipeline's answers, which
+// is good while the stamp is what it was before the find. A list forgets its
+// own memo of them at each Reset, so every list found its pipelines in the
+// map again: 0.22% of ZZZ's render thread (CPU sample 5). As before, the
+// answer is only good while the pipeline lives, which the caller sees to (it
+// is the list's): an entry holds no reference. v11.4: 1024 stamps and 512
+// entries (were 4096 and 2048), for less of the cache, see BufferHash.cpp's
+// map_stamps.
+static volatile LONG64 pipeline_stamps[1024];
+
+static volatile LONG64* pipeline_stamp(ID3D12PipelineState *pipeline)
+{
+	return &pipeline_stamps[((UINT64)(uintptr_t)pipeline * 0x9e3779b97f4a7c15ull) >> 54];
+}
+
+struct PipelineCacheEntry {
+	ID3D12PipelineState *pipeline;
+	LONG64 stamp;
+	// NULL for one that is not registered, which a registration counts
+	// the stamp up for
+	const Dx12PipelineInfo *info;
+};
+static const UINT PIPELINE_CACHE_BITS = 9;
+static thread_local PipelineCacheEntry pipeline_cache[1 << PIPELINE_CACHE_BITS];
+
 volatile bool dx12_keep_shader_bytecode;
 volatile bool dx12_config_loaded;
 static volatile bool graphics_dxil;
@@ -927,6 +954,7 @@ static void pipeline_destroyed(void *object)
 		info = i->second;
 		pipelines.erase(i);
 	}
+	InterlockedIncrement64(pipeline_stamp((ID3D12PipelineState*)object));	// v11.3
 	ReleaseSRWLockExclusive(&pipeline_lock);
 
 	delete info;
@@ -947,6 +975,8 @@ static void register_pipeline(void **ppPipelineState, Dx12PipelineInfo *info)
 	// Like root signatures, identical pipelines are one object
 	AcquireSRWLockExclusive(&pipeline_lock);
 	inserted = pipelines.emplace(pipeline, info).second;
+	if (inserted)
+		InterlockedIncrement64(pipeline_stamp(pipeline));	// v11.3
 	ReleaseSRWLockExclusive(&pipeline_lock);
 
 	if (inserted)
@@ -1480,7 +1510,14 @@ void Dx12GetShaders(size_t from, std::vector<const Dx12ShaderInfo*> *found)
 
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline)
 {
+	// v11.3: from the thread's cache while the stamp says nothing was
+	// registered or destroyed at the address since, see pipeline_stamps
+	PipelineCacheEntry *cached = &pipeline_cache[(((UINT64)(uintptr_t)pipeline * 0x9e3779b97f4a7c15ull) >> 40) & ((1 << PIPELINE_CACHE_BITS) - 1)];
+	LONG64 stamp = *pipeline_stamp(pipeline);
 	const Dx12PipelineInfo *info = NULL;
+
+	if (cached->pipeline == pipeline && cached->stamp == stamp)
+		return cached->info;
 
 	AcquireSRWLockShared(&pipeline_lock);
 	auto i = pipelines.find(pipeline);
@@ -1488,6 +1525,9 @@ const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline)
 		info = i->second;
 	ReleaseSRWLockShared(&pipeline_lock);
 
+	cached->pipeline = pipeline;
+	cached->stamp = stamp;
+	cached->info = info;
 	return info;
 }
 

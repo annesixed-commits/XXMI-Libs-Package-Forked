@@ -317,7 +317,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			presentation_owned_depth++;
 		}
 		profile_command_list_cmd_start(i->get(), &profiling_state);
-		Profiling::Spike::CommandScope spike_command(Profiling::Spike::threshold && dx12_shim, (*i)->ini_line.c_str());
+		// local change 2026-12-05 (v16.4): hot(), was threshold (once for every command; the line is read
+		// for the name of a slow rename and, since his v2.0.0, for the GPU time by ini line: neither is
+		// measured with spike_log_light)
+		Profiling::Spike::CommandScope spike_command(Profiling::Spike::hot() && dx12_shim, (*i)->ini_line.c_str());
 		if ((*i)->leaves_bindings_alone) {
 			(*i)->run(state);
 		} else if ((*i)->binds_known_slots) {
@@ -1899,52 +1902,83 @@ bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandLis
 
 	command_list = command_list->ResolveCommandList();
 
+	// local change 2026-11-21 (v11.7): one virtual call per command says
+	// which kind it is, in place of the dynamic_cast chain that tried the
+	// kinds in turn (see CommandChecksKind). Same results: each kind is what
+	// the matching cast accepted, and a null entry fails as it did.
 	for (auto &command : command_list->commands) {
 		CommandListCommand *cmd = command.get();
 
-		if (IfCommand *branch = dynamic_cast<IfCommand*>(cmd)) {
-			if (!if_only_checks_texture_overrides(branch, slots, depth))
+		if (!cmd)
+			return false;
+		switch (cmd->checks_kind()) {
+		case CommandChecksKind::IF:
+			if (!if_only_checks_texture_overrides(static_cast<IfCommand*>(cmd), slots, depth))
 				return false;
-		} else if (ShaderResourceBatch *batch = dynamic_cast<ShaderResourceBatch*>(cmd)) {
+			break;
+		case CommandChecksKind::SHADER_RESOURCE_BATCH:
 			// The optimiser folds an if/elif/else chain that drives
 			// one slot into a batch, so judge each by the chain it
 			// was folded from. A plain binding fails as it would
 			// outside a batch:
-			for (auto &op : batch->operations) {
-				auto folded = dynamic_cast<ConditionalSlotCopyOperation*>(op.get());
-				IfCommand *branch = folded ? dynamic_cast<IfCommand*>(folded->source_if.get()) : NULL;
+			for (auto &op : static_cast<ShaderResourceBatch*>(cmd)->operations) {
+				ConditionalSlotCopyOperation *folded = op && op->checks_kind() == CommandChecksKind::CONDITIONAL_SLOT_COPY
+					? static_cast<ConditionalSlotCopyOperation*>(op.get()) : NULL;
+				CommandListCommand *source = folded ? folded->source_if.get() : NULL;
+				IfCommand *branch = source && source->checks_kind() == CommandChecksKind::IF
+					? static_cast<IfCommand*>(source) : NULL;
 
 				if (!branch || !if_only_checks_texture_overrides(branch, slots, depth))
 					return false;
 			}
-		} else if (RunExplicitCommandList *run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
+			break;
+		case CommandChecksKind::RUN_EXPLICIT: {
+			RunExplicitCommandList *run = static_cast<RunExplicitCommandList*>(cmd);
 			if (!run->command_list_section
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->command_list, slots, depth + 1)
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->post_command_list, slots, depth + 1))
 				return false;
-		} else if (RunLinkedCommandList *linked = dynamic_cast<RunLinkedCommandList*>(cmd)) {
+			break;
+		}
+		case CommandChecksKind::RUN_LINKED: {
+			RunLinkedCommandList *linked = static_cast<RunLinkedCommandList*>(cmd);
 			if (!linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
 				return false;
-		} else if (CheckTextureOverrideCommand *check = dynamic_cast<CheckTextureOverrideCommand*>(cmd)) {
-			if (!note_checked_slot(check, slots))
+			break;
+		}
+		case CommandChecksKind::CHECK_TEXTURE_OVERRIDE:
+			if (!note_checked_slot(static_cast<CheckTextureOverrideCommand*>(cmd), slots))
 				return false;
-		} else if (CheckTextureOverrideBatch *batch = dynamic_cast<CheckTextureOverrideBatch*>(cmd)) {
-			for (auto &merged : batch->checks) {
+			break;
+		case CommandChecksKind::CHECK_TEXTURE_OVERRIDE_BATCH:
+			for (auto &merged : static_cast<CheckTextureOverrideBatch*>(cmd)->checks) {
 				if (!note_checked_slot(merged.command.get(), slots))
 					return false;
 			}
-		} else if (VariableAssignment *variable = dynamic_cast<VariableAssignment*>(cmd)) {
+			break;
+		case CommandChecksKind::VARIABLE_ASSIGNMENT: {
+			VariableAssignment *variable = static_cast<VariableAssignment*>(cmd);
 			if (!note_assignment(variable->var, -1, NULL, &variable->expression, 0, slots))
 				return false;
-		} else if (ParamOverride *param = dynamic_cast<ParamOverride*>(cmd)) {
+			break;
+		}
+		case CommandChecksKind::PARAM_OVERRIDE: {
+			ParamOverride *param = static_cast<ParamOverride*>(cmd);
 			if (!note_assignment(NULL, param->param_idx, param->param_component, &param->expression, 0, slots))
 				return false;
-		} else if (ConstantAssignmentBatch *constants = dynamic_cast<ConstantAssignmentBatch*>(cmd)) {
-			for (auto &constant : constants->assignments) {
+			break;
+		}
+		case CommandChecksKind::CONSTANT_ASSIGNMENT_BATCH:
+			for (auto &constant : static_cast<ConstantAssignmentBatch*>(cmd)->assignments) {
 				if (!note_assignment(constant.var, constant.param_idx, constant.param_component, NULL, constant.val, slots))
 					return false;
 			}
-		} else if (!dynamic_cast<CommandPlaceholder*>(cmd) && !dynamic_cast<FrameAnalysisDumpCommand*>(cmd)) {
+			break;
+		case CommandChecksKind::IGNORED:
+			break;
+		default:
+			// Anything else, a ConditionalSlotCopyOperation outside a
+			// batch included, as before
 			return false;
 		}
 	}
@@ -6319,6 +6353,19 @@ static void group_parenthesis(CommandListSyntaxTree* tree)
 
 #pragma region OperatorTokenization
 
+// local change 2026-11-20 (v10.2): see CommandListOperator::op_kind. Each of
+// these patterns belongs to exactly one DEFINE_OPERATOR below.
+static CommandListOperator::OperatorKind operator_kind_of(const wchar_t *pattern)
+{
+	if (!wcscmp(pattern, L"&&"))
+		return CommandListOperator::OperatorKind::AND;
+	if (!wcscmp(pattern, L"||"))
+		return CommandListOperator::OperatorKind::OR;
+	if (!wcscmp(pattern, L"random"))
+		return CommandListOperator::OperatorKind::RANDOM;
+	return CommandListOperator::OperatorKind::OTHER;
+}
+
 // Expression operator definitions:
 #define DEFINE_OPERATOR(name, operator_pattern, fn) \
 class name##T : public CommandListOperator { \
@@ -6328,7 +6375,7 @@ public: \
 			CommandListOperatorToken &t, \
 			std::shared_ptr<CommandListToken> rhs \
 		) : CommandListOperator(lhs, t, rhs) \
-	{} \
+	{ op_kind = operator_kind_of(L##operator_pattern); } \
 	static const wchar_t* pattern() { return L##operator_pattern; } \
 	float evaluate(float lhs, float rhs) override { return (fn); } \
 }; \
@@ -6372,7 +6419,7 @@ DEFINE_OPERATOR(random_operator,        "random",    random(rhs));
 
 static bool is_deterministic_operator(CommandListOperator *op)
 {
-	return op->rhs && !dynamic_cast<random_operatorT*>(op);
+	return op->rhs && op->op_kind != CommandListOperator::OperatorKind::RANDOM;	// local change 2026-11-20 (v10.2)
 }
 
 // Whether the value depends on nothing but IniParams and global variables, see
@@ -6381,12 +6428,16 @@ static bool is_deterministic_operator(CommandListOperator *op)
 // lets in what the draw call was made with as well.
 static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw)
 {
-	if (CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable)) {
+	// local change 2026-11-20 (v10.2): to_operator() and as_operand in place
+	// of dynamic_cast (same answers; a null one was neither before either)
+	if (!evaluatable)
+		return false;
+	if (CommandListOperator *op = evaluatable->to_operator()) {
 		if (!is_deterministic_operator(op))
 			return false;
 		return (!op->lhs || expression_is_stateless(op->lhs.get(), of_draw)) && expression_is_stateless(op->rhs.get(), of_draw);
 	}
-	if (CommandListOperand *operand = dynamic_cast<CommandListOperand*>(evaluatable)) {
+	if (CommandListOperand *operand = evaluatable->as_operand) {
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::INI_PARAM:
@@ -6515,18 +6566,20 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 		}
 	}
 
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable);
+	// local change 2026-11-20 (v10.2): to_operator() and op_kind in place of
+	// dynamic_cast, the hot spot of this analysis after an area loads
+	CommandListOperator *op = evaluatable->to_operator();
 	if (!op || !is_deterministic_operator(op))
 		return false;
 
 	rhs_known = known_on_game_draw(op->rhs.get(), &rhs_value);
 	lhs_known = op->lhs && known_on_game_draw(op->lhs.get(), &lhs_value);
 
-	if (dynamic_cast<and_operatorT*>(op) && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
+	if (op->op_kind == CommandListOperator::OperatorKind::AND && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
 		*value = 0;
 		return true;
 	}
-	if (dynamic_cast<or_operatorT*>(op) && ((lhs_known && lhs_value) || (rhs_known && rhs_value))) {
+	if (op->op_kind == CommandListOperator::OperatorKind::OR && ((lhs_known && lhs_value) || (rhs_known && rhs_value))) {
 		*value = 1;
 		return true;
 	}
@@ -6542,10 +6595,11 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 // || is known, as that side cannot be the one that decides.
 static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable)
 {
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
+	// local change 2026-11-20 (v10.2): to_operator() and op_kind in place of dynamic_cast
+	CommandListOperator *op = evaluatable ? evaluatable->to_operator() : NULL;
 	float known;
 
-	if (!dynamic_cast<and_operatorT*>(op) && !dynamic_cast<or_operatorT*>(op))
+	if (!op || (op->op_kind != CommandListOperator::OperatorKind::AND && op->op_kind != CommandListOperator::OperatorKind::OR))
 		return evaluatable;
 	if (known_on_game_draw(op->lhs.get(), &known))
 		return undecided_on_game_draw(op->rhs);

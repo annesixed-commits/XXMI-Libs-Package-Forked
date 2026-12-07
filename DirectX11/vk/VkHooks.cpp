@@ -2105,7 +2105,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 
 	InitCommon();
 	bool mods = mods_enabled();
-	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::threshold)
+	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::hot())	// v17: hot(), not threshold (no GPU timing with spike_log_light)
 		calibrated = calibrated_extension(physical_device, info, &add_calibrated);
 	if (add_calibrated) {
 		names.assign(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);

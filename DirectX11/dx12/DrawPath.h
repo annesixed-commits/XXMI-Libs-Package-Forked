@@ -188,3 +188,12 @@ bool Dx12ScopeCanBindSampler(wchar_t shader_type, UINT slot);
 // Once a dispatch of a mod made it to our list, or was dropped: only the
 // first leaves what Dx12ScopeWrittenBuffer gave out written
 void Dx12ScopeDispatched(bool recorded);
+
+// local change 2026-12-05 (v17.1, ticket F): for copying from a buffer that
+// stands for vertices skinned for a mod (ShimResource::skin_va), in or out of
+// a scope, with the lock of Bridge.h held: the buffer of ours that holds what
+// was skinned for that mesh in the last frame that is done (whichever of the
+// buffers the game skins it to that was), and in *bytes how many bytes of it
+// are vertices. offset is where in them the copy starts. NULL if there are
+// none yet or the copy starts past their end. Not referenced.
+ID3D12Resource* Dx12SkinnedSource(UINT64 skin_va, UINT64 offset, UINT64 *bytes);
