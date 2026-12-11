@@ -12,7 +12,7 @@ class Dx12Device;
 // handles (ReShade's approach). The handles it returns are
 //
 //   bits 56-63  DX12_HEAP_HANDLE_TAG
-//   bits 28-55  index of the heap in dx12_heap_cpu_base
+//   bits 28-55  index of the heap in dx12_heap_entries (v11.6, was dx12_heap_cpu_base)
 //   bits  0-27  byte offset of the descriptor in the heap
 //
 // which still work with the pointer arithmetic applications do on handles.
@@ -30,9 +30,38 @@ const unsigned DX12_HEAP_INDEX_BITS = 16;
 const unsigned DX12_HEAP_TAG_SHIFT = 56;
 const SIZE_T DX12_HEAP_HANDLE_TAG = 0xd1;
 
-extern SIZE_T dx12_heap_cpu_base[1 << DX12_HEAP_INDEX_BITS];
-// Where the heap's mMirror starts, or 0
-extern SIZE_T dx12_heap_mirror_base[1 << DX12_HEAP_INDEX_BITS];
+struct Dx12DescriptorSlot;
+
+// Local change 2026-11-21 (v11.6, not upstream): what the per-call paths need
+// of a heap by its index, in one entry, half a cache line: the real CPU handle
+// of its start (was dx12_heap_cpu_base) and what Dx12SlotsFromCpuHandle and
+// Dx12AdvanceCpuHandle read of the heap proxy (was dx12_heap_proxies[index]
+// and then the proxy, two loads one after the other). Engines copy a table
+// per draw from descriptors all over their heaps, and those two loads missed
+// the cache for range after range (CPU sample 7: 0.25% of the render thread
+// on them in CopyDescriptors alone). cpu_base is set with the index, the rest
+// once the proxy has its records (slots last) and cleared before it goes.
+struct alignas(32) Dx12HeapEntry {
+	SIZE_T cpu_base;
+	// The proxy's mSlots: NULL for a sampler heap or none
+	Dx12DescriptorSlot *volatile slots;
+	// local change 2026-11-22 (v11.15): where the heap's mMirror starts, or
+	// 0 (was dx12_heap_mirror_base[index]). Every descriptor the game writes
+	// to a shader visible heap is looked up here for the handle and then in
+	// that table for the mirror, a second cache line that missed (CPU sample
+	// 9: 0.04% of the render thread on that load in CreateConstantBufferView
+	// alone); in the entry it comes with the handle's line. Set once the
+	// mirror is made, cleared with cpu_base.
+	SIZE_T mirror_base;
+	// The proxy's mCount
+	UINT count;
+	// The proxy's mIncrement, 0 for no proxy
+	UINT16 increment;
+	// The proxy's mIncrementShift
+	UINT8 shift;
+};
+extern Dx12HeapEntry dx12_heap_entries[1 << DX12_HEAP_INDEX_BITS];
+static_assert(sizeof(Dx12HeapEntry) == 32, "Dx12HeapEntry is half a cache line");
 extern class Dx12DescriptorHeap *dx12_heap_proxies[1 << DX12_HEAP_INDEX_BITS];
 
 static inline D3D12_CPU_DESCRIPTOR_HANDLE Dx12OrigCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle)
@@ -40,7 +69,7 @@ static inline D3D12_CPU_DESCRIPTOR_HANDLE Dx12OrigCpuHandle(D3D12_CPU_DESCRIPTOR
 	if ((handle.ptr >> DX12_HEAP_TAG_SHIFT) != DX12_HEAP_HANDLE_TAG)
 		return handle;
 
-	handle.ptr = dx12_heap_cpu_base[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)]
+	handle.ptr = dx12_heap_entries[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)].cpu_base
 		+ (handle.ptr & (((SIZE_T)1 << DX12_HEAP_OFFSET_BITS) - 1));
 	return handle;
 }
@@ -54,7 +83,7 @@ static inline bool Dx12MirrorCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12
 	if ((handle.ptr >> DX12_HEAP_TAG_SHIFT) != DX12_HEAP_HANDLE_TAG)
 		return false;
 
-	base = dx12_heap_mirror_base[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
+	base = dx12_heap_entries[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)].mirror_base;	// v11.15
 	if (!base)
 		return false;
 
@@ -147,7 +176,7 @@ public:
 	Dx12Device *mDevice;
 	volatile LONG mRef;
 
-	// Index in dx12_heap_cpu_base, or -1 if the heap could not be given
+	// Index in dx12_heap_entries (v11.6), or -1 if the heap could not be given
 	// encoded handles and so cannot be wrapped
 	int mIndex;
 	D3D12_CPU_DESCRIPTOR_HANDLE mEncodedStart;
@@ -155,6 +184,10 @@ public:
 	D3D12_DESCRIPTOR_HEAP_TYPE mType;
 	UINT mCount;
 	UINT mIncrement;
+	// local change 2026-11-20 (v10.7): log2 of mIncrement when that is a
+	// power of two, else 0xFF, so that a handle becomes a slot by a shift
+	// rather than a 64-bit division, see Dx12HeapSlotOf in DescriptorShadow.h
+	UINT8 mIncrementShift;
 	// 0 unless the heap is shader visible
 	UINT64 mGpuStart;
 	// What each descriptor of the heap refers to, see DescriptorShadow.h.
@@ -174,7 +207,14 @@ public:
 	// Descriptors cannot be read back from a shader visible heap, so what
 	// such a copy is made from is mMirror: a heap that is not shader
 	// visible, to which the device proxy writes everything the game
-	// writes to this one. NULL without a reserve.
+	// writes to this one. Made for every shader visible CBV/SRV/UAV heap,
+	// with a reserve or without (then the copy goes to a heap of ours).
+	// local change 2026-11-22 (v11.16): except the CBVs the game creates
+	// here, whose records (mSlots) hold all of their description: those
+	// are created from the records where a copy is made, see
+	// copy_from_mirror in DrawPath.cpp. Creating each CBV in the mirror as
+	// well was 0.85% of ZZZ's render thread at their busy spot (CPU sample
+	// 9), as much as the game's own CreateConstantBufferView.
 	UINT mReserve;
 	ID3D12DescriptorHeap *mMirror;
 	Dx12DescriptorArena mArena;

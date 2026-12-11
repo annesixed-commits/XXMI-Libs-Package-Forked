@@ -2,6 +2,7 @@
 
 #include <d3dcompiler.h>
 #include <immintrin.h>
+#include <intrin.h>	// local change 2026-11-20 (v10.3): _mm_prefetch
 
 #include <algorithm>
 #include <bit>
@@ -55,6 +56,8 @@ static struct {
 	// the side heap for a mod's changes and for the game's own tables
 	unsigned table_copies, side_copies, side_base_copies, table_descriptors, side_switches;
 	unsigned table_unbounded, table_no_room;
+	// v11.16: CBVs of those created from their records, see copy_from_mirror
+	unsigned mirror_cbvs;
 	unsigned skin_filter_misses;
 	unsigned buffers_unpacked, skin_stood_in, skin_aliased;
 	// Draws of mods given a buffer the mods wrote in place of the game's
@@ -106,12 +109,26 @@ bool Dx12DrawPipelineWanted(Dx12GraphicsCommandList *list)
 		if (want_all) {
 			wanted = true;
 		} else {
-			AcquireSRWLockShared(&wanted_lock);
-			if (wanted_hashes) {
-				for (const Dx12ShaderInfo *shader : pipeline->shaders)
-					wanted |= shader && wanted_hashes->count(shader->hash);
+			// Local change 2026-11-20 (v11.1, not upstream): the answer
+			// is the same for every list until the generation changes,
+			// so the pipeline keeps it (Dx12PipelineInfo::wanted_cache):
+			// each list forgets its memo when it is reset, which had
+			// every list look the shaders up again, 0.15% of ZZZ's render
+			// thread (CPU sample 4). Before the queue check below, which
+			// is the list's own.
+			UINT64 cached = pipeline->wanted_cache;
+
+			if (cached && (UINT)(cached >> 1) == generation) {
+				wanted = (cached & 1) != 0;
+			} else {
+				AcquireSRWLockShared(&wanted_lock);
+				if (wanted_hashes) {
+					for (const Dx12ShaderInfo *shader : pipeline->shaders)
+						wanted |= shader && wanted_hashes->count(shader->hash);
+				}
+				ReleaseSRWLockShared(&wanted_lock);
+				pipeline->wanted_cache = (UINT64)generation << 1 | (wanted ? 1 : 0);
 			}
-			ReleaseSRWLockShared(&wanted_lock);
 		}
 	}
 
@@ -363,7 +380,8 @@ static uint32_t pick_texture_hash(const Dx12ResourceInfo *info)
 			first = hash;
 	}
 
-	if (!G->match_lower_mip_textures || !info->has_data_hash || G->mTextureOverrideMap.empty())
+	// v11.14: not for a hash of the second mip standing in for the top mip's
+	if (!G->match_lower_mip_textures || !info->has_data_hash || info->data_hash_levels || G->mTextureOverrideMap.empty())
 		return first;
 	for (levels = 1; levels <= LOWER_MIP_TEXTURE_LEVELS; levels++) {
 		for (rule = 0; rule < DX12_FORMAT_RULE_COUNT; rule++) {
@@ -1155,12 +1173,23 @@ static BufferCacheSlot buffer_cache[32768];
 // the cache line, without fetching the slots. Written before the slot is.
 static volatile UINT64 buffer_cache_tags[ARRAYSIZE(buffer_cache)];
 
+// local change 2026-11-20 (v10.3): the first slot of the bucket and the tag of
+// what is asked, split out of buffer_cache_slot for prefetch_buffer_slots,
+// which has to come to the same. ib_va is 0 where no index buffer is asked with.
+static inline BufferCacheSlot* buffer_cache_bucket(UINT64 va, UINT64 bytes, UINT kind, UINT stride, UINT64 ib_va,
+		UINT64 *tag)
+{
+	UINT64 mixed = (va ^ (ib_va * 0x9e3779b97f4a7c15ull) ^ bytes ^ ((UINT64)stride << 40) ^ ((UINT64)kind << 60))
+		* 0xff51afd7ed558ccdull;
+
+	*tag = mixed | 1;
+	return &buffer_cache[(mixed >> 49) & ~(UINT64)(BUFFER_CACHE_WAYS - 1)];
+}
+
 // The first slot of the bucket
 static BufferCacheSlot* buffer_cache_slot(BufferCacheEntry *asked, UINT64 va, UINT64 bytes, UINT kind, UINT stride,
 		const D3D12_INDEX_BUFFER_VIEW *indices, UINT64 *tag)
 {
-	UINT64 mixed;
-
 	asked->va = va;
 	asked->bytes = bytes;
 	asked->kind = kind;
@@ -1170,10 +1199,7 @@ static BufferCacheSlot* buffer_cache_slot(BufferCacheEntry *asked, UINT64 va, UI
 		asked->ib_bytes = indices->SizeInBytes;
 		asked->ib_format = indices->Format;
 	}
-	mixed = (va ^ (asked->ib_va * 0x9e3779b97f4a7c15ull) ^ bytes ^ ((UINT64)stride << 40) ^ ((UINT64)kind << 60))
-		* 0xff51afd7ed558ccdull;
-	*tag = mixed | 1;
-	return &buffer_cache[(mixed >> 49) & ~(UINT64)(BUFFER_CACHE_WAYS - 1)];
+	return buffer_cache_bucket(va, bytes, kind, stride, asked->ib_va, tag);
 }
 
 static bool same_buffer_asked(const BufferCacheEntry *a, const BufferCacheEntry *b)
@@ -1844,12 +1870,16 @@ static const Dx12ListBufferWrites* scope_writes()
 	return scope ? &scope->list->mBufferWrites : NULL;
 }
 
+// local change 2026-12-08 (v19.1): Dx12ReportNote, was Dx12DumpNote, so the
+// line also reaches dx12_report.txt without dx12_dump_hashes: sessions of the
+// game run without a log, and a mod that failed this way left no trace (Alice
+// on v19.0). Once per caller: each passes a static flag.
 static void log_once(bool *reported, const char *message)
 {
 	if (*reported)
 		return;
 	*reported = true;
-	Dx12DumpNote("*** %s\n", message);
+	Dx12ReportNote("*** %s\n", message);
 }
 
 // What follows also answers for a draw of a Vulkan game (vk/VkDrawPath),
@@ -1872,12 +1902,15 @@ bool Dx12ScopeHasShader(Dx12ShaderStage stage)
 	return !!scope->pipeline->shaders[stage];
 }
 
+// local change 2026-12-08 (v19.1): into dx12_report.txt without
+// dx12_dump_hashes too (Dx12ReportNote, was Dx12DumpNote), see log_once.
+// Once per reason: every caller passes a constant text.
 void Dx12ScopeUnsupported(const char *what)
 {
 	static std::unordered_set<std::string> reported;
 
 	if (reported.insert(what).second)
-		Dx12DumpNote("*** A mod tried %s for a draw or dispatch of the game, which is not possible on D3D12 yet. Ignored.\n", what);
+		Dx12ReportNote("*** A mod tried %s for a draw or dispatch of the game, which is not possible on D3D12 yet. Ignored.\n", what);
 }
 
 void Dx12SamplerBindingIgnored(const wchar_t *ini_line)
@@ -2836,6 +2869,41 @@ bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 	return true;
 }
 
+// local change 2026-11-22 (v11.16): copies size descriptors of the game's heap,
+// from the one at GPU handle base on, to cpu (a heap of ours or the reserve).
+// From the heap's mirror, which has all of them but the CBVs the game created
+// in the heap (see Dx12DescriptorHeap::mMirror): those are then created at cpu
+// from their records. The record of a CBV the game copied there from another
+// heap says the same as the mirror, so creating that one again comes to the
+// same. Mods have about 65 tables of 500 descriptors in all copied a frame in
+// ZZZ, the game creates many more CBVs than that.
+static void copy_from_mirror(Dx12DescriptorHeap *heap, UINT size, D3D12_CPU_DESCRIPTOR_HANDLE cpu, UINT64 base)
+{
+	const Dx12DescriptorSlot *slot = Dx12SlotFromGpuHandle(heap, base, 0);
+	D3D12_CONSTANT_BUFFER_VIEW_DESC desc;
+	D3D12_CPU_DESCRIPTOR_HANDLE at;
+	UINT64 first;
+	UINT i;
+
+	dx12_shim->device->CopyDescriptorsSimple(size, cpu, heap->MirrorCpuHandle(base), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	if (!slot)
+		return;
+	// The callers keep the table in the heap, this is to be sure of it
+	first = (UINT64)(slot - heap->mSlots);
+	if (size > heap->mCount - first)
+		size = (UINT)(heap->mCount - first);
+	for (i = 0; i < size; i++, slot++) {
+		if (slot->kind != DX12_VIEW_CBV)
+			continue;
+		// A null CBV has a record of offset 0, see Dx12ShadowConstantBufferView
+		desc.BufferLocation = slot->offset;
+		desc.SizeInBytes = slot->size;
+		at.ptr = cpu.ptr + (SIZE_T)i * heap->mIncrement;
+		dx12_shim->device->CreateConstantBufferView(desc.BufferLocation ? &desc : NULL, at);
+		stats.mirror_cbvs++;
+	}
+}
+
 // Room for a table of size descriptors for root parameter parameter in the
 // heap the draw reads views from: the reserve of the game's, or the side heap
 // where the game's has none
@@ -2912,7 +2980,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 
 	if (!table_room(size, location->parameter, &changed.cpu, &changed.gpu))
 		return NULL;
-	dx12_shim->device->CopyDescriptorsSimple(size, changed.cpu, heap->MirrorCpuHandle(base), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	copy_from_mirror(heap, size, changed.cpu, base);	// v11.16
 
 	changed.parameter = location->parameter;
 	changed.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -3011,7 +3079,7 @@ static bool prepare_side_tables()
 		}
 		stats.side_base_copies++;
 		stats.table_descriptors += sizes[i];
-		dx12_shim->device->CopyDescriptorsSimple(sizes[i], cpu, heap->MirrorCpuHandle(arguments->values[i]), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		copy_from_mirror(heap, sizes[i], cpu, arguments->values[i]);	// v11.16
 	}
 
 	for (i = 0; i < game->heap_count; i++)
@@ -3084,7 +3152,7 @@ static bool grow_side_tables()
 		}
 		stats.side_base_copies++;
 		stats.table_descriptors += size;
-		dx12_shim->device->CopyDescriptorsSimple(size, cpu, heap->MirrorCpuHandle(arguments->values[i]), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		copy_from_mirror(heap, size, cpu, arguments->values[i]);	// v11.16
 		scope->side_base[i] = gpu;
 		scope->side_size[i] = size;
 		set_root_argument(scope->list->mOrig, scope->compute, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, (UINT)i, gpu.ptr);
@@ -3605,17 +3673,18 @@ static bool is_skinning_shader(const Dx12ShaderInfo *shader)
 static bool skin_view(const Dx12DescriptorSlot *view, UINT count, UINT64 *va, UINT *stride, ID3D12Resource **resource)
 {
 	UINT64 elements = view->offset + view->size;
-	Dx12ResourceInfo info;
+	// local change 2026-11-20 (v10.7): the basics only, see ResourceTracker.h
+	Dx12ResourceBasics info;
 
 	// D3D12_SRV_DIMENSION_BUFFER and D3D12_UAV_DIMENSION_BUFFER are both 1
 	if (!view->resource || view->dimension != 1 || view->size != count)
 		return false;
-	if (!Dx12GetResourceInfo(view->resource, &info) || info.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !info.va)
+	if (!Dx12GetResourceBasics(view->resource, &info) || info.dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !info.va)
 		return false;
-	if (info.desc.Width % elements || info.desc.Width / elements > 2048)
+	if (info.width % elements || info.width / elements > 2048)
 		return false;
 
-	*stride = (UINT)(info.desc.Width / elements);
+	*stride = (UINT)(info.width / elements);
 	*va = info.va + view->offset * *stride;
 	if (resource)
 		*resource = view->resource;
@@ -4140,6 +4209,13 @@ bool Dx12ScopePostSkinReady()
 void Dx12ScopePostSkinFailed()
 {
 	scope->post_skin = Dx12DrawScope::PostSkin::Failed;
+}
+
+// local change 2026-12-08 (v19.1), see DrawPath.h: the frame number as
+// Dx12ScopePostSkinList and Dx12GameListResources::CommitWrites have it
+bool Dx12PostSkinWrittenThisFrame(const ShimResource *resource)
+{
+	return resource->post_skin_frame == (UINT64)G->frame_no.load() + 1;
 }
 
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes)
@@ -6086,11 +6162,18 @@ static bool register_guard(CommandListExpression *expression, const CommandListC
 	return true;
 }
 
+// local change 2026-11-21 (v11.8, a diagnostic): the filters worked out and
+// the time that took, for the line note_override_changes writes. With the
+// lock held, as they are worked out.
+static UINT filters_worked_out;
+static UINT64 filter_ticks;
+
 // With the lock held
 // The hashes are of the shaders the engine is told of, by stage and 0 for
 // none
 static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool patched_shader = false)
 {
+	UINT64 started = ticks();	// v11.8, see note_override_changes
 	CommandListCheckedSlots slots = {};
 	bool only_checks = !patched_shader;
 	Dx12ShaderStage stage;
@@ -6156,6 +6239,8 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool p
 	filter->texture_count = (BYTE)slots.texture_count;
 	filter->override_generation = G->shader_override_generation;
 	InterlockedExchange(&filter->generation, (LONG)config_generation);
+	filters_worked_out++;	// v11.8
+	filter_ticks += ticks() - started;
 }
 
 // shaders are those the engine is told of, which for a dispatch that skins
@@ -6177,6 +6262,62 @@ static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderIn
 		patched_shader |= !patch_added_textures(added, textures);
 	}
 	work_out_filter(&pipeline->filter, hashes, patched_shader);
+}
+
+// local change 2026-11-21 (v11.11): a ShaderRegex link changes the
+// ShaderOverride of one hash, the linked shader's (see
+// ShaderRegexGroup::link_command_lists_and_filter_index), but it moves
+// G->shader_override_generation on for every filter. On ZZZ a group links
+// every new vertex shader, and each present that linked one had the filter
+// of every pipeline worked out again at its next draw the engine looked at:
+// ~336 of them in ~3.4 ms at each such present (v11.9 session: 626 links at
+// 330 presents in 20 minutes). A filter goes by the ShaderOverrides of its
+// own shaders' hashes, by what was worked out of those shaders (DXIL patches)
+// and by the configuration (config_generation). So one from before such
+// links, none of whose hashes they linked, is what working it out again would
+// give: it is kept and its generation moved on. Only override_generation is
+// written for that, which a reader without the lock takes either way, as the
+// rest stays as it is. Any other change of the generation (a reload, a link
+// Dx12DrawPathFrameEnded did not make) has every filter from before it
+// worked out again, as before. All of this with the lock held.
+//   linked_at: each hash those links linked, by the generation after the
+//     present that linked it last
+//   spare_from: the generation from which on all changes were such links
+//   filters_kept, kept_ticks: for the line note_override_changes writes, the
+//     filters kept and the time the draws that kept theirs took after that,
+//     as they still take the lock
+// v11.12: most are kept without the lock now (filter_kept_unlocked); this is
+// for the rest (a filter older than the last present's links, or links too
+// many to record).
+static std::unordered_map<UINT64, unsigned> linked_at;
+static unsigned spare_from;
+static UINT filters_kept;
+static UINT64 kept_ticks;
+
+// Whether the filter holds for the shaders of hashes (by stage, as
+// work_out_filter is given them), kept or as it was. One kept has the time
+// that happened left in *kept_at.
+static bool filter_holds(Dx12DrawFilter *filter, const UINT64 *hashes, UINT64 *kept_at)
+{
+	unsigned generation = filter->override_generation;
+
+	if (filter->generation != (LONG)config_generation)
+		return false;
+	if (generation == G->shader_override_generation)
+		return true;
+	// Not what changed since the last present, which is not known yet
+	if (G->shader_override_generation != seen_override_generation
+	    || generation < spare_from || generation > seen_override_generation)
+		return false;
+	for (Dx12ShaderStage stage : graphics_stages) {
+		auto found = linked_at.find(hashes[stage]);
+		if (found != linked_at.end() && found->second > generation)
+			return false;
+	}
+	filter->override_generation = seen_override_generation;
+	filters_kept++;
+	*kept_at = ticks();
+	return true;
 }
 
 void Dx12WorkOutFilter(Dx12DrawFilter *filter, const UINT64 *shader_hashes)
@@ -6318,7 +6459,12 @@ static void add_draw_stamps(DrawStamps *stamps, const BufferCacheEntry *cached, 
 static SlowReason buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va, UINT64 bytes, UINT kind, UINT stride,
 		const D3D12_INDEX_BUFFER_VIEW *indices, DrawStamps *stamps = NULL)
 {
-	BufferCacheEntry asked = {}, cached;
+	// local change 2026-11-20 (v10.3): of asked, only what was asked (up to
+	// generation) is read, by buffer_cache_slot and same_buffer_asked, so
+	// only that is zeroed: zeroing all 168 bytes for every buffer of every
+	// draw was ~0.3% of the render thread (CPU sample, memset_repmovs)
+	BufferCacheEntry asked, cached;
+	memset(&asked, 0, offsetof(BufferCacheEntry, generation));
 	UINT64 stamp, tag;
 	BufferCacheSlot *slot = buffer_cache_slot(&asked, va, bytes, kind, stride, indices, &tag);
 	const volatile UINT64 *tags = &buffer_cache_tags[slot - buffer_cache];
@@ -6399,9 +6545,37 @@ struct alignas(64) DrawMemo {
 	INT32 counters[DRAW_MEMO_COUNTERS];
 	BYTE times[DRAW_MEMO_COUNTERS];
 	DrawMemoKey key;
+	// local change 2026-11-23 (v13.2): for a list that recorded copies,
+	// which upstream's 396f3179 has read the memo's ranges from
+	// draw_memo_ranges (224 bytes of another 14 MB array, a cache miss a
+	// draw: 0.08% of ZZZ's render thread on that line in SAMPLE 19, and
+	// with the rest of the check the memo cost more than the per-buffer
+	// lookups it saved there). Here, in the memo's own last cache line:
+	// the slot (Dx12ListBufferWrites::recorded_slot) of each resource of
+	// those ranges. A list whose recorded_slots has none of them set
+	// recorded no copy to any of the resources, so to none of the ranges,
+	// and the ranges are not read. range_slot_count is DRAW_MEMO_NO_SLOTS
+	// when the ranges are not complete (then, as before, no list with
+	// copies takes the memo).
+	UINT16 range_slots[2 * DRAW_MEMO_BUFFERS + 1];
+	BYTE range_slot_count;
 };
+const BYTE DRAW_MEMO_NO_SLOTS = 0xff;
+// The slots fit in what alignas(64) left unused: a memo is still 4 cache lines
+static_assert(sizeof(DrawMemo) == 256, "DrawMemo grew: see prefetch_draw_memo and the sizes below");
 const UINT DRAW_MEMO_WAYS = 2;
-static DrawMemo draw_memos[8192];
+// local change 2026-11-20 (v10.7): 65536 rather than 8192 (12 MB rather than
+// 1.5). A busy scene's few thousand draws in 4096 buckets of two left the
+// buckets with three or more of them going round evicting each other every
+// frame; at this size that is rare. Most of what is looked up stays in a large
+// L3 (96 MB on a 5800X3D), and prefetch_draw_memo fetches the bucket early.
+// v13.0 (2026-11-23, on the dev's master c5d3d0c1): a memo is 256 bytes now
+// (19 counters since the third counter of an address), so 16 MB, and
+// draw_memo_ranges below is 14 MB more, of which a draw reads its 224 bytes
+// only when its list recorded a copy to a resource with the slot of one of
+// the memo's (v13.2, range_slots; v13.0 and v13.1: whenever its list had
+// recorded any copy).
+static DrawMemo draw_memos[65536];
 // Published under the corresponding memo's sequence. Only lists with writes need it.
 static DrawBufferRanges draw_memo_ranges[ARRAYSIZE(draw_memos)];
 
@@ -6444,6 +6618,8 @@ static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, 
 		if (memcmp(&slot->key, key, offsetof(DrawMemoKey, vbs) + vb_count * sizeof(D3D12_VERTEX_BUFFER_VIEW)))
 			continue;
 		memcpy(&memo.config, &slot->config, offsetof(DrawMemo, key) - offsetof(DrawMemo, config));
+		// v16: and our v13.2 fields after key, which his copy above stops short of
+		memcpy(memo.range_slots, slot->range_slots, sizeof(DrawMemo) - offsetof(DrawMemo, range_slots));
 		if (slot->seq != seq || memo.tag != tag)
 			continue;
 		if (memo.config != config_generation || memo.count > DRAW_MEMO_COUNTERS)
@@ -6454,8 +6630,22 @@ static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, 
 			total += (UINT64)*(const volatile LONG64*)((const BYTE*)draw_memos + memo.counters[i]) * memo.times[i];
 		if (total != memo.total)
 			return false;
-		if (writes->recorded.empty())
+		// v13.0: any_recorded(), not recorded.empty() as upstream has it:
+		// since v11.2 the map keeps old destinations, see Dx12ListBufferWrites
+		if (!writes->any_recorded())
 			return true;
+
+		// v13.2, see DrawMemo: without a copy recorded to any of the
+		// resources the memo went by, Dx12ListWroteBuffer below would
+		// say no for each of its ranges
+		if (memo.range_slot_count <= ARRAYSIZE(memo.range_slots)) {
+			bool recorded = false;
+
+			for (i = 0; i < memo.range_slot_count; i++)
+				recorded |= writes->slot_recorded(memo.range_slots[i]);
+			if (!recorded)
+				return true;
+		}
 
 		DrawBufferRanges buffers = draw_memo_ranges[slot - draw_memos];
 		if (slot->seq != seq || !buffers.complete || buffers.count > ARRAYSIZE(buffers.ranges))
@@ -6506,6 +6696,13 @@ static void remember_draw(DrawMemo *bucket, UINT64 tag, const DrawMemoKey *key, 
 	buffers.count = stamps->buffers.count;
 	buffers.complete = stamps->buffers.complete;
 	memcpy(buffers.ranges, stamps->buffers.ranges, buffers.count * sizeof(*buffers.ranges));
+	// v13.2, see DrawMemo
+	slot->range_slot_count = DRAW_MEMO_NO_SLOTS;
+	if (stamps->buffers.complete && stamps->buffers.count <= ARRAYSIZE(slot->range_slots)) {
+		for (i = 0; i < stamps->buffers.count; i++)
+			slot->range_slots[i] = (UINT16)Dx12ListBufferWrites::recorded_slot(stamps->buffers.ranges[i].resource);
+		slot->range_slot_count = (BYTE)stamps->buffers.count;
+	}
 	InterlockedExchange(&slot->seq, seq + 2);
 }
 
@@ -6517,18 +6714,88 @@ static bool settings_slow()
 	    || G->analyse_frame;
 }
 
+// local change 2026-11-21 (v11.12): filter_holds keeps a filter that the links
+// at the presents since it was last right did not touch, but only once its
+// draw has taken the lock: after each present that linked a shader, the first
+// draw of every pipeline the engine looked at went the slow way, with the
+// lock and the engine (v11.11 harness: ~1.4 us a draw, more with the command
+// lists of real mods). The links of the last present that changed only links
+// are recorded for the draws to tell without the lock: the generation it
+// started from, the one it left and the hashes it linked (count over the size
+// of the array: too many to say). Written at the frame end with the lock held,
+// see Dx12DrawPathFrameEnded; link_record_seq is odd while it is.
+static volatile LONG link_record_seq;
+static volatile unsigned link_record_from, link_record_to;
+static volatile UINT link_record_count;
+static volatile UINT64 link_record_hashes[64];
+// The filters kept that way, for the line note_override_changes writes
+static volatile LONG filters_kept_unlocked;
+
+// Without the lock: whether a filter last right at the generation the links of
+// the last present started from still holds, which it does when they linked
+// none of the shaders it goes by (as filter_holds finds with the lock). Its
+// generation is then moved on, unless something else wrote it meanwhile: only
+// override_generation, which every reader takes either way. current is
+// G->shader_override_generation as the caller read it.
+static bool filter_kept_unlocked(const Dx12DrawFilter *filter, const Dx12DrawFilter *worked_out,
+		const Dx12PipelineInfo *pipeline, unsigned current)
+{
+	UINT64 hashes[DX12_STAGE_COUNT] = {}, linked[ARRAYSIZE(link_record_hashes)];
+	unsigned from, to;
+	UINT count, i;
+	LONG seq;
+
+	seq = link_record_seq;
+	if (seq & 1)
+		return false;
+	from = link_record_from;
+	to = link_record_to;
+	count = link_record_count;
+	if (!from || to != current || worked_out->override_generation != from || count > ARRAYSIZE(linked))
+		return false;
+	for (i = 0; i < count; i++)
+		linked[i] = link_record_hashes[i];
+	if (link_record_seq != seq)
+		return false;
+
+	// The shaders work_out_filter was given: a dispatch that skins is a draw
+	// with its shader for the vertex shader, see Dx12Dispatch
+	if (pipeline->shaders[DX12_STAGE_CS]) {
+		hashes[DX12_STAGE_VS] = pipeline->shaders[DX12_STAGE_CS]->hash;
+	} else {
+		for (Dx12ShaderStage stage : graphics_stages)
+			hashes[stage] = pipeline->shaders[stage] ? pipeline->shaders[stage]->hash : 0;
+	}
+	for (Dx12ShaderStage stage : graphics_stages) {
+		for (i = 0; i < count; i++) {
+			if (linked[i] == hashes[stage])
+				return false;
+		}
+	}
+	InterlockedCompareExchange((volatile LONG*)&const_cast<Dx12DrawFilter*>(filter)->override_generation, (LONG)to, (LONG)from);
+	InterlockedIncrement(&filters_kept_unlocked);
+	return true;
+}
+
 // Without the lock: whether the command lists of the pipeline would do nothing
 // but ask about buffers, as of now. The filter as read is left in *worked_out.
-static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_out)
+// pipeline is the one it is of, NULL for none (no filter_kept_unlocked).
+static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_out,
+		const Dx12PipelineInfo *pipeline)
 {
 	LONG generation;
 	UINT64 guards;
+	unsigned current;
 
 	generation = filter->generation;
 	if (!generation || generation != (LONG)config_generation)
 		return SLOW_FILTER;
 	memcpy(worked_out, filter, sizeof(*worked_out));
-	if (filter->generation != generation || worked_out->override_generation != G->shader_override_generation)
+	current = G->shader_override_generation;
+	if (filter->generation != generation)
+		return SLOW_FILTER;
+	if (worked_out->override_generation != current
+	    && (!pipeline || !filter_kept_unlocked(filter, worked_out, pipeline, current)))	// v11.12
 		return SLOW_FILTER;
 	if (!worked_out->only_checks)
 		return SLOW_LISTS;
@@ -6546,11 +6813,61 @@ static SlowReason filter_is_boring(const Dx12DrawFilter *filter, Dx12DrawFilter 
 
 bool Dx12FilterOnlyChecks(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_out)
 {
-	return filter_is_boring(filter, worked_out) == SLOW_NOT;
+	return filter_is_boring(filter, worked_out, NULL) == SLOW_NOT;
 }
 
 // Without the lock. SLOW_NOT only if the engine would look at the draw and
 // leave it at that.
+// local change 2026-11-20 (v10.3): the lookups of a draw wait on memory one
+// after the other (CPU sample: buffer_is_boring's time is at its first reads of
+// the tags and of the slot, draw_memo_holds' at that of the bucket). Fetching
+// those cache lines ahead lets the waits overlap. A prefetch changes no result.
+// v16: takes the bucket draw_is_boring worked out (the dev's 889f7e3e), rather
+// than working it out from the key a second time.
+static inline void prefetch_draw_memo(const DrawMemo *bucket)
+{
+	for (size_t at = 0; at < DRAW_MEMO_WAYS * sizeof(DrawMemo); at += 64)
+		_mm_prefetch((const char*)bucket + at, _MM_HINT_T0);
+}
+
+// The tag lines of the buckets of all the buffers draw_is_boring is about to
+// ask buffer_is_boring about, as it asks, then the slot each tag points at
+static void prefetch_buffer_slots(const Dx12CmdState *game, const Dx12DrawFilter *worked_out, const Dx12PipelineInfo *pipeline)
+{
+	BufferCacheSlot *buckets[33];	// a vertex buffer per bit of vbs + the index buffer
+	UINT64 tags[33];
+	UINT n = 0, i, way, vbs;
+	unsigned long slot;
+
+	for (vbs = worked_out->vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+		if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
+			continue;
+		buckets[n] = buffer_cache_bucket(game->vertex_buffers[slot].BufferLocation, game->vertex_buffers[slot].SizeInBytes,
+				PUBLISHED_VERTEX_BUFFER, game->vertex_buffers[slot].StrideInBytes, game->index_buffer.BufferLocation, &tags[n]);
+		n++;
+	}
+	if (worked_out->ib && game->index_buffer.BufferLocation) {
+		buckets[n] = buffer_cache_bucket(game->index_buffer.BufferLocation, game->index_buffer.SizeInBytes,
+				PUBLISHED_INDEX_BUFFER, 0, 0, &tags[n]);
+		n++;
+	}
+	for (i = 0; i < n; i++)
+		_mm_prefetch((const char*)&buffer_cache_tags[buckets[i] - buffer_cache], _MM_HINT_T0);
+	for (i = 0; i < n; i++) {
+		const volatile UINT64 *bucket_tags = &buffer_cache_tags[buckets[i] - buffer_cache];
+
+		for (way = 0; way < BUFFER_CACHE_WAYS; way++) {
+			if (bucket_tags[way] != tags[i])
+				continue;
+			// seq and what buffer_is_boring copies of data, up to entry
+			_mm_prefetch((const char*)&buckets[i][way], _MM_HINT_T0);
+			_mm_prefetch((const char*)&buckets[i][way] + 64, _MM_HINT_T0);
+			_mm_prefetch((const char*)&buckets[i][way] + 128, _MM_HINT_T0);
+			break;
+		}
+	}
+}
+
 static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline)
 {
 	SlowReason reason;
@@ -6580,7 +6897,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 			return SLOW_SKIN;
 	}
 
-	reason = filter_is_boring(&pipeline->filter, &worked_out);
+	reason = filter_is_boring(&pipeline->filter, &worked_out, pipeline);
 	if (reason != SLOW_NOT)
 		return reason;
 
@@ -6590,36 +6907,62 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	stamps.buffers.count = 0;
 	stamps.buffers.complete = true;
 
+	// local change 2026-11-20 (v10.3): the memo key is built before the root
+	// signature is looked at (it was after), so that the memo's bucket is
+	// fetched meanwhile. Building the key changes nothing outside of it, so
+	// what this returns is the same either way.
+	// What is not there is not looked up, see the Dx12Scope functions
+	memo_key.ib = game->index_buffer;
+	memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
+	// v20 (the dev's v2.2.0, 715f9e40): the key is no longer zeroed where it
+	// is declared; only what a draw fills in is hashed and compared (the
+	// views up to memo_buffers), so vb_slots starts at 0 here, as in his copy
+	// of this code. Without it the |= below works on whatever the stack held.
+	memo_key.vb_slots = 0;
+	for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+		if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
+			continue;
+		if (memo_buffers == DRAW_MEMO_BUFFERS) {
+			stamps.whole = false;
+			break;
+		}
+		memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
+		memo_key.vb_slots |= 1u << slot;
+		memo_buffers++;
+	}
+	// The memo is of the buffers as all lists left them, which the list's
+	// own copies may not have. v13.0 (2026-11-23), with the dev's 396f3179:
+	// that no longer turns the memo off for a list that recorded copies
+	// (up to v12.3: stamps.whole = false here): draw_memo_holds asks the
+	// list about the ranges the memo went by. v16: with the dev's 889f7e3e,
+	// the bucket and tag are worked out once here, and the prefetch, the
+	// lookup and remember_draw all take them.
+	UINT64 tag = 0;
+	DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
+	if (bucket)
+		prefetch_draw_memo(bucket);	// local change 2026-11-20 (v10.3), v16: takes the bucket
+
 	signature = Dx12ListRootSignature(list, false);
 	if (signature && ini_params_reach_shaders(signature))
 		return SLOW_INI_PARAMS;
 
 	{
+		// v17 (the dev's v2.0.0): his scope for the buffers' share of the filter
+		// and his three reasons, around our order of things. The key and its
+		// bucket are from before the root signature, see above: those few
+		// stores are outside of what the scope times.
 		Profiling::Spike::SampledScope spike_buffers(Profiling::Spike::DX12_FILTER_BUFFERS);
 
-		// What is not there is not looked up, see the Dx12Scope functions
-		memo_key.ib = game->index_buffer;
-		memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
-		memo_key.vb_slots = 0;
-		for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
-			if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
-				continue;
-			if (memo_buffers == DRAW_MEMO_BUFFERS) {
-				stamps.whole = false;
-				break;
-			}
-			memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
-			memo_key.vb_slots |= 1u << slot;
-			memo_buffers++;
-		}
-		UINT64 tag = 0;
-		DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
-		if (!list->mBufferWrites.recorded.empty())
+		// v13.0: any_recorded(), not recorded.empty() as upstream has it, see
+		// draw_memo_holds. v20: the key, tag and bucket are from before the
+		// root signature (see above); his v2.2.0 copy of them here is left out.
+		if (list->mBufferWrites.any_recorded())
 			Profiling::Spike::reason(14, L"draws on a list that copied to buffers before them");
 		if (bucket && draw_memo_holds(bucket, tag, &memo_key, memo_buffers, &list->mBufferWrites)) {
 			Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
 		} else {
 			Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
+			prefetch_buffer_slots(game, &worked_out, pipeline);	// local change 2026-11-20 (v10.3)
 			for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 				if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 					continue;
@@ -6696,7 +7039,7 @@ static SlowReason skin_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	if (skin_noted_live && va_filter_has(skin_noted_filter, skin->output_va))
 		return SLOW_SKIN;
 
-	reason = filter_is_boring(&pipeline->filter, &worked_out);
+	reason = filter_is_boring(&pipeline->filter, &worked_out, pipeline);
 	if (reason != SLOW_NOT)
 		return reason;
 
@@ -6892,6 +7235,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		hashes[stage] = pipeline->shaders[stage] ? pipeline->shaders[stage]->hash : 0;
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_DRAW, L"draw with vs", hashes[DX12_STAGE_VS]);
+	UINT64 kept_at = 0;	// v11.11, see filter_holds
 
 	if (timed)
 		times[0] = ticks();
@@ -6903,8 +7247,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	if (timed)
 		times[1] = ticks();
 
-	if (pipeline->filter.generation != (LONG)config_generation
-	    || pipeline->filter.override_generation != G->shader_override_generation)
+	if (!filter_holds(&pipeline->filter, hashes, &kept_at))	// v11.11
 		work_out_filter(pipeline, pipeline->shaders);
 
 	if (reason == SLOW_SKIN) {
@@ -6965,6 +7308,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		stats.draw_ticks += times[3] - times[2];
 		stats.after_ticks += times[4] - times[3];
 	}
+	if (kept_at)	// v11.11, see filter_holds
+		kept_ticks += ticks() - kept_at;
 	Dx12ShimUnlock();
 	return true;
 }
@@ -7032,8 +7377,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		// vertex shaders are run for
 		shaders[DX12_STAGE_VS] = pipeline->shaders[DX12_STAGE_CS];
 		hashes[DX12_STAGE_VS] = shaders[DX12_STAGE_VS]->hash;
-		if (pipeline->filter.generation != (LONG)config_generation
-		    || pipeline->filter.override_generation != G->shader_override_generation)
+		UINT64 kept_at = 0;	// v11.11, see filter_holds
+		if (!filter_holds(&pipeline->filter, hashes, &kept_at))
 			work_out_filter(pipeline, shaders);
 
 		open_scope(&scope_storage, list, pipeline, true);
@@ -7062,6 +7407,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 		prime_filter(pipeline);
 		close_scope();
+		if (kept_at)	// v11.11
+			kept_ticks += ticks() - kept_at;
 		Dx12ShimUnlock();
 		return true;
 	}
@@ -7166,6 +7513,17 @@ static void log_selected_shaders()
 // here, so the ones it has made pipelines of since the last frame are linked
 // up now.
 static size_t regex_linked_shaders;
+// local change 2026-11-21 (v11.8, a diagnostic): for the line that
+// note_override_changes writes to dx12_report.txt
+static UINT regex_links_noted, override_change_presents;
+// local change 2026-11-21 (v11.9): the hashes of the shaders link_shader_regex
+// linked this present, for the wanted set and (v11.11) linked_at, see
+// Dx12DrawPathFrameEnded;
+// and how often the set was built from all ShaderOverrides and the time the
+// set took, for note_override_changes
+static std::vector<UINT64> linked_hashes;
+static UINT wanted_rebuilds;
+static UINT64 wanted_ticks;
 
 void Dx12DrawPathConfigReloaded()
 {
@@ -7247,7 +7605,10 @@ static void link_shader_regex()
 		return;
 
 	for (const Dx12ShaderInfo *shader : found) {
-		link_shader_regex_groups_dx12(shader);
+		unsigned generation = G->shader_override_generation;	// v11.9
+
+		if (link_shader_regex_groups_dx12(shader))
+			regex_links_noted++;	// v11.8
 
 		// The engine is shown a dispatch that skins as a draw with this
 		// shader for its vertex shader, see Dx12Dispatch
@@ -7256,10 +7617,82 @@ static void link_shader_regex()
 
 			as_vertex_shader.hash = shader->hash;
 			as_vertex_shader.stage = DX12_STAGE_VS;
-			if (link_shader_regex_groups_dx12(&as_vertex_shader))
+			if (link_shader_regex_groups_dx12(&as_vertex_shader)) {
+				regex_links_noted++;	// v11.8
 				Dx12DumpNote("Skinning: compute shader %016llx is taken to skin meshes, its dispatches are draws to the mods\n", shader->hash);
+			}
+		}
+		// local change 2026-11-21 (v11.9): each link here is of the
+		// shader's own hash (the groups and DxilGameShader link
+		// shader->hash, the skinning one has the same), and every link
+		// moves the generation on
+		if (G->shader_override_generation != generation)
+			linked_hashes.push_back(shader->hash);
+	}
+
+	// local change 2026-11-23 (v13.3): the DXIL patches the loader's thread
+	// finished since the last present (DxilPatch.cpp, PatchJobs). Up to now
+	// their shaders were as ones no group changed; DxilGameShader links what
+	// matched, as it would have above. A patched shader without a command
+	// list of its group links nothing, and the filters of its pipelines,
+	// worked out while it was not there yet, say it is not patched (see
+	// work_out_filter): the generation is moved on for them here, with the
+	// hash among the linked ones, which has just those filters worked out
+	// again (filter_holds) at their next draw.
+	if (shader_regex_dxil_groups) {
+		static std::vector<const Dx12ShaderInfo*> late;
+
+		late.clear();
+		DxilTakeFinished(&late);
+		for (const Dx12ShaderInfo *shader : late) {
+			unsigned generation = G->shader_override_generation;
+			bool patched = DxilGameShader(shader, true, NULL) != NULL;
+
+			if (G->shader_override_generation == generation && patched)
+				G->shader_override_generation++;
+			if (G->shader_override_generation != generation) {
+				linked_hashes.push_back(shader->hash);
+				regex_links_noted++;
+			}
 		}
 	}
+}
+
+// local change 2026-11-21 (v11.8, a diagnostic): how often the ShaderOverrides
+// change in play, each time of which the filters of the pipelines with a
+// newly linked shader (every pipeline's, for any other change) are worked out
+// again at their next draw that the engine looks at (v11.11, see
+// filter_holds; v11.12, filter_kept_unlocked). A line in dx12_report.txt at
+// most every 5 seconds, when something changed. With the lock held.
+// v15.0 (2026-12-01): upstream 0bd6ceaf renamed the function this is called
+// from to Dx12DrawPathFrameEnded, once per frame of the game: the present, or
+// where frame generation or Reflex markers end a frame (PresentPass.cpp). The
+// "presents" of our comments and of this line are those frame ends; the line's
+// text stays as it was, as the skill's session_report.py reads it.
+static void note_override_changes()
+{
+	static ULONGLONG last;
+	LARGE_INTEGER frequency;
+	ULONGLONG now;
+
+	if (!regex_links_noted && !override_change_presents && !filters_worked_out && !filters_kept && !filters_kept_unlocked
+	    && !wanted_ticks)
+		return;
+	now = GetTickCount64();
+	if (now - last < 5000)
+		return;
+	last = now;
+	QueryPerformanceFrequency(&frequency);
+	Dx12ReportNote("ShaderRegex links: since the last line %u game shaders were linked, the ShaderOverrides changed at %u presents"
+		" (%Iu ShaderOverride hashes now), %u filters were worked out in %.2f ms and %u kept as they were by draws without"
+		" the lock and %u by draws with it (which took %.2f ms after that), the wanted shaders took %.2f ms (%u times built"
+		" from all ShaderOverrides)\n",
+		regex_links_noted, override_change_presents, G->mShaderOverrideMap.size(), filters_worked_out,
+		filter_ticks * 1000.0 / frequency.QuadPart, (UINT)InterlockedExchange(&filters_kept_unlocked, 0), filters_kept,
+		kept_ticks * 1000.0 / frequency.QuadPart, wanted_ticks * 1000.0 / frequency.QuadPart, wanted_rebuilds);
+		// v11.9: the wanted ones; v11.11: the kept ones; v11.12: without the lock
+	regex_links_noted = override_change_presents = filters_worked_out = filters_kept = wanted_rebuilds = 0;
+	filter_ticks = kept_ticks = wanted_ticks = 0;
 }
 
 void Dx12DrawPathFrameEnded()
@@ -7274,7 +7707,10 @@ void Dx12DrawPathFrameEnded()
 	if (G->hunting == HUNTING_MODE_ENABLED)
 		log_selected_shaders();
 
+	// v11.9: what link_shader_regex changes, see the wanted set below
+	unsigned generation_before_links = G->shader_override_generation;
 	link_shader_regex();
+	unsigned generation_after_links = G->shader_override_generation;
 	update_reaches();
 	if (!skin_dumps.empty())
 		finish_skin_dumps();
@@ -7311,11 +7747,11 @@ void Dx12DrawPathFrameEnded()
 		Dx12DumpNote("  Skinning: %u dispatches of the game were shown to the mods as draws and %u with such a shader were not, "
 			"mods had their own vertices skinned %u times and failed to %u times, %u vertex buffers of draws were swapped for those, "
 			"%Iu of them are kept, %u draws the filter stopped for one had none. Descriptor tables copied: %u in the game's reserve, "
-			"%u in the side heap for mods and %u for the game's own, of %u descriptors in all, switching to that heap %u times; "
-			"%u tables could not be for having no end or no known heap, %u for want of room\n",
+			"%u in the side heap for mods and %u for the game's own, of %u descriptors in all (%u of them CBVs made from their records), "
+			"switching to that heap %u times; %u tables could not be for having no end or no known heap, %u for want of room\n",
 			stats.skin_dispatches, stats.skin_unconfirmed, stats.skin_replaced, stats.skin_failed, stats.skin_swapped,
 			skin_outputs.size(), stats.skin_filter_misses, stats.table_copies, stats.side_copies, stats.side_base_copies,
-			stats.table_descriptors, stats.side_switches, stats.table_unbounded, stats.table_no_room);
+			stats.table_descriptors, stats.mirror_cbvs, stats.side_switches, stats.table_unbounded, stats.table_no_room);
 		Dx12DumpNote("  Buffers of the game that mods write: %u have one of ours standing in, which %u vertex buffers of mod draws were swapped for\n",
 			dx12_standins_live, stats.written_swapped);
 		Dx12DumpNote("  Mod draws with shaders of their own: %u made with them, %u of those with the game's root signature extended for them, %u with the game's for want of a pipeline with them\n",
@@ -7341,19 +7777,99 @@ void Dx12DrawPathFrameEnded()
 	}
 
 	if (seen_override_generation != G->shader_override_generation) {
+		// local change 2026-11-21 (v11.9): when all that changed since the
+		// set was last brought up to date is what link_shader_regex linked
+		// just now, the set gains those hashes, which is what building it
+		// again from every ShaderOverride gives: a link only adds a
+		// ShaderOverride or changes one, and anything else (a reload
+		// included) has it built again. On ZZZ there is a ShaderOverride for
+		// every vertex shader the game has made, so building the set took
+		// longer the longer the game ran, at each present that linked a
+		// shader, with the lock held.
+		bool links_alone = seen_override_generation == generation_before_links
+		    && G->shader_override_generation == generation_after_links;
+		bool only_links = wanted_hashes && links_alone;
+		UINT64 started = ticks();
+
 		seen_override_generation = G->shader_override_generation;
+		// local change 2026-11-21 (v11.11): what filter_holds goes by
+		if (links_alone) {
+			for (UINT64 hash : linked_hashes)
+				linked_at[hash] = seen_override_generation;
+		} else {
+			linked_at.clear();
+			spare_from = seen_override_generation;
+		}
+		// local change 2026-11-21 (v11.12): and filter_kept_unlocked
+		InterlockedIncrement(&link_record_seq);
+		if (links_alone && linked_hashes.size() <= ARRAYSIZE(link_record_hashes)) {
+			link_record_from = generation_before_links;
+			link_record_to = seen_override_generation;
+			link_record_count = (UINT)linked_hashes.size();
+			for (size_t i = 0; i < linked_hashes.size(); i++)
+				link_record_hashes[i] = linked_hashes[i];
+		} else {
+			link_record_from = link_record_to = 0;
+			link_record_count = 0;
+		}
+		InterlockedIncrement(&link_record_seq);
 
-		hashes = new HashSet();
-		for (const auto &entry : G->mShaderOverrideMap)
-			hashes->insert(entry.first);
+		if (only_links) {
+			AcquireSRWLockExclusive(&wanted_lock);
+			for (UINT64 hash : linked_hashes)
+				wanted_hashes->insert(hash);
+			ReleaseSRWLockExclusive(&wanted_lock);
+		} else {
+			hashes = new HashSet();
+			for (const auto &entry : G->mShaderOverrideMap)
+				hashes->insert(entry.first);
 
-		AcquireSRWLockExclusive(&wanted_lock);
-		std::swap(wanted_hashes, hashes);
-		ReleaseSRWLockExclusive(&wanted_lock);
-		delete hashes;
-		config_generation++;
+			AcquireSRWLockExclusive(&wanted_lock);
+			std::swap(wanted_hashes, hashes);
+			ReleaseSRWLockExclusive(&wanted_lock);
+			delete hashes;
+			wanted_rebuilds++;
+		}
+		wanted_ticks += ticks() - started;
+		// local change 2026-11-21 (v11.8): this moved config_generation on
+		// too, which threw away all that is cached from the TextureOverride
+		// sections: the boring textures, buffers and constant buffers, the
+		// draw memos, the published resources and the section ends. The
+		// ShaderOverrides change each time a ShaderRegex group links a new
+		// game shader (on ZZZ every new vertex shader), so after loads and in
+		// fights all of that was worked out again from nothing, present after
+		// present. None of it depends on a ShaderOverride. What does is
+		// checked against G->shader_override_generation itself (the filters,
+		// see filter_is_boring and filter_holds) or against dx12_draw_generation
+		// (which pipelines are wanted, here). What skinning had noted, learned
+		// and rejected went with it and still does, by collect_skin_aliases
+		// starting over (config_generation is never 0), so that the mods see
+		// the same as before.
+		// local change 2026-11-21 (v11.13): but not where all that changed is
+		// that shaders were linked. What skinning learned of a mod's mesh (a
+		// draw of it had the mod's ...IB or ...Texcoord) holds after a link as
+		// before, as does what it noted. Starting over had the mesh of an older
+		// mod (no ...Blend section, see collect_skin_aliases) skinned as the
+		// game's in the frame after every present that linked a shader, until
+		// a draw told it again: through all the presents of a load that keep
+		// linking new shaders (ZZZ has every new vertex shader linked), so such
+		// a mod showed up once the game stopped making shaders. Likely their "a
+		// mod a bit load slow" (older than v11.6); the skin harness's mode 5
+		// with links=1 shows it. What a link can make wrong is a rejection: a
+		// mesh whose draws the engine could not look at yet (no linked shader)
+		// was let go of after SKIN_CONFIRM_FRAMES as no mod's. So the
+		// rejections go, and such meshes are noted again.
+		if (links_alone)
+			skin_rejected.clear();
+		else
+			skin_aliases_config = 0;
 		dx12_draw_generation++;
+		override_change_presents++;	// v11.8, see note_override_changes
 	}
+	linked_hashes.clear();	// v11.9: taken in above, if there were any
+	note_override_changes();	// v11.8
+	DxilReportPatches();	// v12.3
+	Dx12ReportAllocations();	// v13.4 (diagnostic)
 
 	if (want_all != all) {
 		want_all = all;

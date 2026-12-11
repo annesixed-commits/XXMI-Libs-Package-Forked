@@ -30,6 +30,9 @@ struct ShimResource;
 // A compute shader of a mod normally goes to our own list, which is executed
 // before the game's. Copies and dispatches that consume the draw's skinned
 // vertices run on the game's list after skinning.
+// (local change 2026-12-08, v19.1: a copy from a buffer of the game that holds
+// no skinned vertices, such as a constant buffer, stays on our list, unless
+// its destination was written after skinning in this frame; see copy_buffer.)
 // A mod can read a constant buffer of the game, as those are
 // filled in by the time the game binds them. What it writes that a draw of
 // the game recorded earlier uses is written to another resource, so that the
@@ -176,6 +179,9 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
 Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource = nullptr);
 bool Dx12ScopePostSkinReady();
 void Dx12ScopePostSkinFailed();
+// local change 2026-12-08 (v19.1): whether a post-skinning command wrote the
+// resource in this frame (ShimResource::post_skin_frame), for copy_buffer
+bool Dx12PostSkinWrittenThisFrame(const ShimResource *resource);
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);
 bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);

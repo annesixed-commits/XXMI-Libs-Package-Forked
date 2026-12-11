@@ -36,7 +36,9 @@ void Dx12DumpDraw(Dx12GraphicsCommandList *list, const char *type, UINT count, U
 // has to say is needed most from sessions of a game run without a log
 void Dx12DumpNote(const char *format, ...);
 // Dx12DumpNote, but into dx12_report.txt without dx12_dump_hashes too: for
-// what another key asked to have reported
+// what another key asked to have reported, and (local change 2026-12-08,
+// v19.1) the draw path's once-per-reason *** lines (log_once and
+// Dx12ScopeUnsupported in DrawPath.cpp)
 void Dx12ReportNote(const char *format, ...);
 // Only to dx12_report.txt, from any thread, also one that is in the middle of
 // writing the report: the line is left out while another holds it

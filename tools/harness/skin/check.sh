@@ -17,6 +17,7 @@ cases="0||bar low
 3||square
 4||square
 5||bar low
+5|links=1|bar low
 6||bar low
 7|second|bar low second
 8|drawfirst|low
@@ -43,7 +44,13 @@ cases="0||bar low
 24|skinmotion|moved||59
 24|skinmotion twopass|moved-second-bone||2
 25|skinmotion|moved-second-bone
-26|skinmotion|moved-second-bone"
+26|skinmotion|moved-second-bone
+27|place|bar low"
+# Mode 5 with links=1 has a new vertex shader linked at every present from frame
+# 10 on, as while a game loads: the older mod's mesh has to stay the mod's
+# through those. Its skinned buffer is always the same one, which keeps the hash
+# it was given, so this does not show what a game's rotating skinned buffers
+# make of skinning starting over at each link (v11.13).
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -58,6 +65,10 @@ cases="0||bar low
 # Mode 9's weights are copied from GPU buffers whose data has a hash, which a
 # copy carries since the D3D12 shim follows them, so the square is the mod's;
 # the second mesh, of as many vertices, must stay the game's.
+# Mode 27 (local, v19.1) copies vb0 and then vs-cb0 (a root constant buffer
+# with place) in its ...IB section, in the order of Alice's legA section: its
+# draw has to be made. v19.0 failed the section at the second copy and drew
+# nothing.
 
 spots() {
 	# skin.exe output -> the names of the spots drawn

@@ -7,7 +7,7 @@
 // skinned there: the game mesh is a small square on the left, the mod's a
 // wide bar on the right.
 //
-// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone [rtss]] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings]
+// skin.exe [frames=120] [nodll] [deform] [dump=file.bmp] [queuelife] [queuegone [rtss]] [devicelife] [second] [others=N] [second_at=N] [drawfirst] [unhashed] [reuse_at=N] [replace_at=N] [reupload_at=N] [fault_at=N] [stall_at=N] [rs11] [place] [noheap] [bindings] [links=N]
 // Prints what is drawn where the game's and the mod's meshes go. Exits with 1
 // when D3D12 fails, an argument is unknown or a lifetime case goes wrong.
 // queuelife: before that, does what RTSS did to ZZZ: holds a queue by an
@@ -20,6 +20,11 @@
 // the presenting queue after it, and the first queue is replaced by the queue
 // of the recreated swap chain (check.sh looks for that in the log).
 // devicelife: the same with the device, before the one the frames use is made.
+// links=N: from frame 10 on, every N frames a pipeline with a vertex shader of
+// a new hash is made and never drawn, as a game makes them while it loads: the
+// shim links each to the [ShaderRegex] sections at the present after. What it
+// learned of the meshes a mod is for (an older mod: no ...Blend) has to hold
+// through that.
 // second: another game mesh above the square, of as many vertices but with
 // weights and indices of its own, which no mod is for.
 // others=N: that mesh skinned and drawn N more times, each to a buffer of its
@@ -57,6 +62,7 @@
 #include "../common/window.h"
 #include <d3d12.h>
 #include <d3d11on12.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +71,7 @@
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
 
 #define CHECK(x) do { HRESULT hr__ = (x); if (FAILED(hr__)) { printf("FAILED %s = 0x%08x at line %d\n", #x, (unsigned)hr__, __LINE__); fflush(stdout); ExitProcess(1); } } while (0)
@@ -193,6 +200,26 @@ static ID3D12Resource* upload_unhashed(ID3D12GraphicsCommandList *list, std::vec
 }
 
 static bool signature_1_1;
+static UINT links_every;
+
+// links=N: a pipeline of desc with a vertex shader that number makes new, and no
+// pixel shader. Left alive and never drawn.
+static void make_linked_pipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, UINT number)
+{
+	char source[128];
+	ID3DBlob *code = NULL, *errors = NULL;
+	ID3D12PipelineState *pso;
+
+	sprintf_s(source, "float4 main(float3 pos : POSITION) : SV_Position { return float4(pos, %u.0); }", number);
+	if (FAILED(D3DCompile(source, strlen(source), NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &code, &errors))) {
+		printf("links: FAILED to compile: %s\n", errors ? (const char*)errors->GetBufferPointer() : "?");
+		ExitProcess(1);
+	}
+	desc.VS = { code->GetBufferPointer(), code->GetBufferSize() };
+	desc.PS = {};
+	CHECK(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
+	code->Release();
+}
 
 static ID3D12RootSignature* root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc)
 {
@@ -367,6 +394,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
 		else if (!strcmp(argv[a], "skinmotion")) skin_motion = place_vector = true;
 		else if (!strcmp(argv[a], "twopass")) two_pass = true;
+		else if (!strncmp(argv[a], "links=", 6)) links_every = atoi(argv[a] + 6);
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
@@ -838,6 +866,8 @@ int main(int argc, char **argv)
 			DispatchMessageW(&message);
 		}
 		wait_for(frame_fences[back]);
+		if (links_every && f >= 10 && !((f - 10) % links_every))
+			make_linked_pipeline(draw_pso_desc, f + 2);
 		if (replace_at && f == replace_at) {
 			wait_for(signal());
 			placed->Release();

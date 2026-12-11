@@ -159,7 +159,9 @@ struct Dx12InputElement {
 // What DrawPath has worked out about the draws made with a pipeline state,
 // kept with it to be found without a lookup. Written with the lock of the
 // draw path held and read without: generation is 0 while the rest is being
-// written.
+// written. Local change 2026-11-21 (v11.11): override_generation is also
+// moved on alone where the rest still holds (DrawPath.cpp, filter_holds);
+// v11.12: also without the lock, by a compare-and-swap (filter_kept_unlocked).
 struct Dx12DrawFilter {
 	volatile LONG generation;
 	UINT override_generation;
@@ -193,6 +195,11 @@ struct Dx12PipelineInfo {
 	UINT vb_read_slots = 0;
 	bool vb_reads_known = false;
 	mutable Dx12DrawFilter filter = {};
+	// Local change 2026-11-20 (v11.1, not upstream): what
+	// Dx12DrawPipelineWanted worked out from the shaders alone, as
+	// dx12_draw_generation << 1 | wanted, 0 for nothing yet. Shared by all
+	// lists, which forget their own memo of it each time they are reset.
+	mutable volatile UINT64 wanted_cache = 0;
 
 	// What a graphics pipeline was created from, for creating it again
 	// with another input layout or other shaders: a pipeline state stream,

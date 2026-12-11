@@ -504,6 +504,8 @@ static void report_hashes(bool info, size_t pipeline_count, size_t signature_cou
 		t->unknown_format, t->untracked, t->not_mappable, t->out_of_bounds, t->copy_propagated, t->copy_partial);
 	REPORT("  Deferred texture hashes: %lld uploads and %lld copies, %lld uploads hashed at once, %lld hashed on the CPU at execution, %lld results superseded, %lld uploads of lists never executed\n",
 		t->deferred, t->copy_deferred, t->hashed_at_once, t->deferred_on_cpu, t->deferred_superseded, t->deferred_abandoned);
+	// v11.14
+	REPORT("  Second mips hashed to stand in until the top mip came: %lld\n", t->second_mips);
 
 	REPORT("  Buffer uploads: %lld hashed (%.1f MB). Not hashed: %lld dynamic, %lld source not mappable, %lld untracked, %lld out of bounds. Copies: %lld moved a hash\n",
 		b->hashed, b->hashed_bytes / 1048576.0, b->dynamic, b->not_mappable, b->untracked, b->out_of_bounds, b->copy_propagated);

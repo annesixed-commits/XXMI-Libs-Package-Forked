@@ -9,6 +9,7 @@
 #include "Dx12GpuTiming.h"
 #include "DrawPath.h"
 #include "PresentPass.h"
+#include "ResourceTracker.h"
 #include "../profiling.h"
 #include "../WaitTiming.h"
 
@@ -194,7 +195,11 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
+		// local change 2026-12-05 (v16.3, diagnostic): the time in the
+		// call, for the report's frame times line (the same in Present1)
+		LONG64 began = Dx12AllocClock();
 		hr = mOrig->Present(SyncInterval, Flags);
+		Dx12NotePresentCall(began);
 	}
 	if (SUCCEEDED(hr))
 		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
@@ -221,7 +226,9 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
+		LONG64 began = Dx12AllocClock();	// v16.3
 		hr = mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
+		Dx12NotePresentCall(began);
 	}
 	if (SUCCEEDED(hr))
 		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);

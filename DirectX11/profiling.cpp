@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <intrin.h>	// v17.1: __rdtsc
 #include <unordered_map>
 
 void Profiling::Overhead::clear()
@@ -546,6 +547,7 @@ namespace Profiling {
 	namespace Spike {
 		INT64 threshold;
 		bool command_detail;
+		bool light;	// v16.4, see profiling.h
 		const wchar_t *reason_names[NUM_REASONS];
 		volatile LONG reason_counts[NUM_REASONS];
 		thread_local UINT32 sample_state;
@@ -711,6 +713,15 @@ static FILE *spike_log;
 static INT64 spike_freq;
 static INT64 spike_event_min;
 static INT64 spike_last_present;
+// v17.1: what the processor ran, read at every Present. The cycle counts of the
+// calling thread and of the process at the last Present and the thread that
+// read them, and the processor's time stamp counter against the performance
+// counter since the first frame: the rate that turns cycles into milliseconds
+static DWORD spike_cpu_thread;
+static ULONG64 spike_cpu_thread_cycles;
+static ULONG64 spike_cpu_process_cycles;
+static INT64 spike_cpu_start_ticks;
+static ULONG64 spike_cpu_start_tsc;
 static double spike_average_ms;
 static double spike_relative;
 
@@ -721,6 +732,16 @@ static const double spike_window_ms = 5000;
 static vector<float> spike_window_frames;
 static double spike_window_total_ms;
 static unsigned spike_window_spikes;
+// v17.1: the CPU time of the frames of the window whose numbers are known, and of
+// those among them that were logged as slow; wall = the frames' own time
+static unsigned spike_window_cpu_frames;
+static double spike_window_cpu_wall_ms;
+static double spike_window_cpu_thread_ms;
+static double spike_window_cpu_process_ms;
+static unsigned spike_window_cpu_slow_frames;
+static double spike_window_cpu_slow_wall_ms;
+static double spike_window_cpu_slow_thread_ms;
+static double spike_window_cpu_slow_process_ms;
 static INT64 spike_window_ticks[NUM_CATEGORIES][2];
 static unsigned spike_window_count[NUM_CATEGORIES][2];
 static UINT64 spike_window_bytes[NUM_CATEGORIES][2];
@@ -854,17 +875,20 @@ void Profiling::Spike::init(float threshold_ms, float relative, bool detail, con
 	if (!was_enabled) {
 		// The time since the last Present we saw is not a frame time:
 		spike_last_present = 0;
+		spike_cpu_thread = 0;	// v17.1: nor are the cycles since it
+		spike_cpu_start_ticks = 0;
 		spike_average_ms = 0;
 	}
 
 	// The config is loaded more than once while the game starts
 	static float header_threshold_ms = -1, header_relative = -1;
-	static bool header_detail;
-	if (threshold_ms == header_threshold_ms && relative == header_relative && detail == header_detail)
+	static bool header_detail, header_light;
+	if (threshold_ms == header_threshold_ms && relative == header_relative && detail == header_detail && light == header_light)
 		goto enable;
 	header_threshold_ms = threshold_ms;
 	header_relative = relative;
 	header_detail = detail;
+	header_light = light;	// v16.4
 
 	fwprintf(spike_log, L"Logging frames that take longer than");
 	if (threshold_ms)
@@ -881,23 +905,43 @@ void Profiling::Spike::init(float threshold_ms, float relative, bool detail, con
 			L"  Mod state is sampled after frame actions and observed at the following Present.\n"
 			L"  GPU: per D3D12 direct and compute queue and Vulkan graphics and compute queue, busy time and\n"
 			L"  what the queue was idle for between submissions, written a few frames later, once known.\n"
+			L"  CPU: how long the render thread, and all threads of the process, ran on a processor in the frame\n"
+			L"  (cycle counters read at every Present; a thread that spins while it waits counts as running).\n"
+			L"  A slow frame in which the render thread ran little was WAITING; the process's number says whether\n"
+			L"  other threads of the process (the game's, the graphics driver's, 3DMigoto's) were busy meanwhile.\n"
+			L"  For a single short frame the process's number is rough.\n"
 			L"Every %.0f seconds a summary of the frames since is written as well.\n\n",
 			spike_window_ms / 1000);
-	if (detail)
+	if (detail && !light)
 		fwprintf(spike_log, L"The \"command list self time\" lines add up to the command list execution of the same\n"
 				L"column. They slow the frame down themselves: use them for shares, not for frame times.\n"
 				L"The CPU times by ini section are those of its command lists less the command lists they run.\n"
 				L"The GPU times by ini line come from timestamps that slow the GPU down themselves, and so\n"
 				L"do the GPU times per queue.\n\n");
+	// v16.4
+	if (light)
+		fwprintf(spike_log, L"Light (spike_log_light = 1): only what is met a few times a frame is measured. What 3DMigoto\n"
+				L"does for every draw, descriptor, hashed upload and write of a mod resource is not: its time is\n"
+				L"inside \"outside the measured parts\" (hashing buffer uploads again at ExecuteCommandLists:\n"
+				L"inside \"ExecuteCommandLists, our part\"), and the \"Per frame:\" reason counts are left out.\n"
+				L"Nor are the waits timed or the GPU times per queue and per ini line taken (the lines above on\n"
+				L"them are for the full log: their hooks and timestamps cost time themselves).\n\n");
 	fflush(spike_log);
 
 enable:
 	if (!spike_timer_ticks)
 		measure_timer_cost();
 	spike_relative = relative;
-	command_detail = detail;
+	command_detail = detail && !light;	// v16.4
 	threshold = threshold_ms ? (INT64)((double)threshold_ms * freq.QuadPart / 1000.0) : INT64_MAX;
-	WaitTimingInstall();
+	// local change 2026-12-05 (v17): not with spike_log_light. His v2.0.0 hooks
+	// ten wait functions of kernelbase for the whole process to time waits;
+	// light measures only what is met a few times a frame and adds nothing
+	// to the game's own calls. A reload that takes light off installs them
+	// then (the function does it once). v18.0: not one that shares a code
+	// page with kernelbase's VirtualProtect (see WaitTiming.cpp).
+	if (!light)
+		WaitTimingInstall();
 }
 
 bool Profiling::Spike::on_render_thread()
@@ -974,6 +1018,26 @@ void Profiling::Spike::add_sampled(Category category, INT64 ticks)
 
 	total.ticks.fetch_add(ticks * SAMPLED_INTERVAL, std::memory_order_relaxed);
 	total.count.fetch_add(SAMPLED_INTERVAL, std::memory_order_relaxed);
+}
+
+// Local change 2026-11-20 (v11.1): SampledScope's work while the spike log is
+// on, see profiling.h
+INT64 Profiling::Spike::sampled_start()
+{
+	LARGE_INTEGER now;
+
+	if (!sample_this_call())
+		return 0;
+	QueryPerformanceCounter(&now);
+	return now.QuadPart;
+}
+
+void Profiling::Spike::sampled_end(Category category, INT64 start)
+{
+	LARGE_INTEGER now;
+
+	QueryPerformanceCounter(&now);
+	add_sampled(category, now.QuadPart - start);
 }
 
 void Profiling::Spike::SelfTime::begin(bool root)
@@ -1097,8 +1161,11 @@ static void spike_log_outside(double frames)
 	for (int i = 0; i < Profiling::Spike::FIRST_NESTED; i++)
 		accounted += spike_window_ticks[i][0];
 	double outside_ms = spike_window_total_ms - spike_ms(accounted);
-	fwprintf(spike_log, L"  %8.3fms                          outside 3DMigoto on the render thread (game, driver)\n",
-			outside_ms > 0 ? outside_ms / frames : 0);
+	// v17: as in frame() since v16.4: with spike_log_light what 3DMigoto does
+	// per draw is in this number too (his line is new in v2.0.0)
+	fwprintf(spike_log, L"  %8.3fms                          %ls\n", outside_ms > 0 ? outside_ms / frames : 0,
+			Profiling::Spike::light ? L"outside the measured parts on the render thread (game, driver, 3DMigoto per draw)"
+			: L"outside 3DMigoto on the render thread (game, driver)");
 }
 
 static void spike_log_gpu_queue(Profiling::Spike::GpuApi api, const Profiling::Spike::GpuQueueFrame &queue, double frames)
@@ -1136,6 +1203,18 @@ static void spike_log_window()
 			spike_mods_disabled ? L"OFF" : L"on",
 			frames, spike_window_total_ms / frames,
 			frames * 1000.0 / spike_window_total_ms, percentile, worst, spike_window_spikes);
+	// v17.1: only the frames whose numbers were known are in these sums
+	if (spike_window_cpu_frames) {
+		fwprintf(spike_log, L"  CPU: the render thread ran %.2fms a frame (%.0f%% of the time), all threads of the process %.1f cores; "
+				L"in the %u slow frames the render thread ran %.2fms of their %.2fms, the process %.2fms\n",
+				spike_window_cpu_thread_ms / spike_window_cpu_frames,
+				100 * spike_window_cpu_thread_ms / spike_window_cpu_wall_ms,
+				spike_window_cpu_process_ms / spike_window_cpu_wall_ms,
+				spike_window_cpu_slow_frames, spike_window_cpu_slow_thread_ms, spike_window_cpu_slow_wall_ms,
+				spike_window_cpu_slow_process_ms);
+	} else {
+		fwprintf(spike_log, L"  CPU: not known for these frames (the first 100ms, or the Present was not on one thread)\n");
+	}
 	for (int api = 0; api < Profiling::Spike::NUM_GPU_APIS; api++) {
 		if (!spike_window_gpu_queue_frames[api])
 			continue;
@@ -1249,6 +1328,14 @@ static void spike_log_window()
 	spike_window_frames.clear();
 	spike_window_total_ms = 0;
 	spike_window_spikes = 0;
+	spike_window_cpu_frames = 0;
+	spike_window_cpu_wall_ms = 0;
+	spike_window_cpu_thread_ms = 0;
+	spike_window_cpu_process_ms = 0;
+	spike_window_cpu_slow_frames = 0;
+	spike_window_cpu_slow_wall_ms = 0;
+	spike_window_cpu_slow_thread_ms = 0;
+	spike_window_cpu_slow_process_ms = 0;
 	spike_window_gpu_queues.clear();
 	spike_window_gpu_lines.clear();
 	spike_window_sections.clear();
@@ -1347,6 +1434,38 @@ void Profiling::Spike::frame(bool mods_disabled)
 	spike_last_present = now.QuadPart;
 	spike_present_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
 
+	// v17.1: how long this thread and the whole process ran on a processor since the last Present. Both
+	// numbers are -1 when the thread's is not known: this is the first frame, another thread presented
+	// the frame before, a count went back, or less than 100ms have passed to measure the cycle rate
+	// over. Such a frame has no CPU line and is left out of the summary's sums. Called on the presenting
+	// thread only. "Ran" is what the cycle counters call it: a thread that spins while it waits runs. The
+	// process's count is every thread in the process (the game's, the graphics driver's, ours) and is
+	// brought up to date for threads running elsewhere only when they are switched out, so for one
+	// short frame it is a rough number; over a summary it evens out.
+	double cpu_thread_ms = -1, cpu_process_ms = -1;
+	{
+		ULONG64 thread_cycles = 0, process_cycles = 0;
+		DWORD thread = GetCurrentThreadId();
+		bool read = QueryThreadCycleTime(GetCurrentThread(), &thread_cycles) &&
+			QueryProcessCycleTime(GetCurrentProcess(), &process_cycles);
+		ULONG64 tsc = __rdtsc();
+		if (!spike_cpu_start_ticks) {
+			spike_cpu_start_ticks = now.QuadPart;
+			spike_cpu_start_tsc = tsc;
+		}
+		double elapsed_ms = spike_ms((double)(now.QuadPart - spike_cpu_start_ticks));
+		// A thread id is handed out again once its thread has ended, and a count that went back would wrap
+		if (read && !first_frame && thread == spike_cpu_thread && elapsed_ms >= 100
+		    && thread_cycles >= spike_cpu_thread_cycles && process_cycles >= spike_cpu_process_cycles) {
+			double cycles_per_ms = (double)(tsc - spike_cpu_start_tsc) / elapsed_ms;
+			cpu_thread_ms = (double)(thread_cycles - spike_cpu_thread_cycles) / cycles_per_ms;
+			cpu_process_ms = (double)(process_cycles - spike_cpu_process_cycles) / cycles_per_ms;
+		}
+		spike_cpu_thread = read ? thread : 0;
+		spike_cpu_thread_cycles = thread_cycles;
+		spike_cpu_process_cycles = process_cycles;
+	}
+
 	for (int i = 0; i < NUM_CATEGORIES; i++) {
 		for (int thread = 0; thread < 2; thread++) {
 			ticks[i][thread] = spike_totals[i][thread].ticks.exchange(0, std::memory_order_relaxed);
@@ -1435,6 +1554,18 @@ void Profiling::Spike::frame(bool mods_disabled)
 		|| (spike_relative && spike_average_ms && frame_ms >= spike_average_ms * spike_relative);
 	if (slow)
 		spike_window_spikes++;
+	if (cpu_thread_ms >= 0) {
+		spike_window_cpu_frames++;
+		spike_window_cpu_wall_ms += frame_ms;
+		spike_window_cpu_thread_ms += cpu_thread_ms;
+		spike_window_cpu_process_ms += cpu_process_ms;
+		if (slow) {
+			spike_window_cpu_slow_frames++;
+			spike_window_cpu_slow_wall_ms += frame_ms;
+			spike_window_cpu_slow_thread_ms += cpu_thread_ms;
+			spike_window_cpu_slow_process_ms += cpu_process_ms;
+		}
+	}
 	if (spike_window_total_ms >= spike_window_ms)
 		spike_log_window();
 
@@ -1452,14 +1583,19 @@ void Profiling::Spike::frame(bool mods_disabled)
 	fwprintf(spike_log, L"[%02u:%02u:%02u.%03u] frame %u: %.2fms (recent average %.2fms)%ls\n",
 			time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
 			frame_no, frame_ms, spike_average_ms, mods_disabled ? L", mods OFF" : L"");
+	// v17.1
+	if (cpu_thread_ms >= 0)
+		fwprintf(spike_log, L"  CPU: the render thread ran %.2fms of the frame's %.2fms, all threads of the process %.2fms (%.1f cores)\n",
+				cpu_thread_ms, frame_ms, cpu_process_ms, cpu_process_ms / frame_ms);
 
 	INT64 accounted = 0;
 	for (int i = 0; i < FIRST_NESTED; i++)
 		accounted += ticks[i][0];
 	fwprintf(spike_log, L"  Render thread:\n");
 	spike_log_totals(NULL, ticks, count, bytes, 0, FIRST_NESTED, 0);
-	fwprintf(spike_log, L"  %10.2fms  outside 3DMigoto (game, driver)\n",
-			spike_ms(frame_ticks > accounted ? frame_ticks - accounted : 0));
+	// v16.4: with spike_log_light our per-draw work is not measured, so it is in this number too
+	fwprintf(spike_log, L"  %10.2fms  %ls\n", spike_ms(frame_ticks > accounted ? frame_ticks - accounted : 0),
+			light ? L"outside the measured parts (game, driver, 3DMigoto per draw)" : L"outside 3DMigoto (game, driver)");
 	spike_log_totals(L"Included in the above (inclusive; may overlap)", ticks, count, bytes, FIRST_NESTED, NUM_CATEGORIES, 0);
 	spike_log_totals(L"Other threads (categories may overlap)", ticks, count, bytes, 0, NUM_CATEGORIES, 1);
 

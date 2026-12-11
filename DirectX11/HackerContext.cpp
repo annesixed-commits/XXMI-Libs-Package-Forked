@@ -2024,7 +2024,7 @@ STDMETHODIMP HackerContext::Map(THIS_
 	hr = mOrigContext1->Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
 
 	if (MapType == D3D11_MAP_WRITE_NO_OVERWRITE && !Subresource && mImmediateContext &&
-			!G->hunting && Profiling::mode != Profiling::Mode::SUMMARY && !Profiling::Spike::threshold) {
+			!G->hunting && Profiling::mode != Profiling::Mode::SUMMARY && !Profiling::Spike::hot()) {	// v16.4: hot(), was threshold
 		if (SUCCEEDED(hr) && pResource && pMappedResource && pMappedResource->pData && G->cache_resource_data != DataCacheBindFlags::INVALID)
 			TrackNoOverwrite(pResource, pMappedResource);
 	} else {
@@ -2040,7 +2040,7 @@ STDMETHODIMP_(void) HackerContext::Unmap(THIS_
 	/* [annotation] */
 	__in  UINT Subresource)
 {
-	if (Profiling::mode == Profiling::Mode::SUMMARY || Profiling::Spike::threshold ||
+	if (Profiling::mode == Profiling::Mode::SUMMARY || Profiling::Spike::hot() ||	// v16.4: hot(), was threshold
 			((mNoOverwriteMaps.empty() || Subresource || !FinishNoOverwrite(pResource)) && !mMappedResources.empty()))
 		TrackAndDivertUnmap(pResource, Subresource);
 	mOrigContext1->Unmap(pResource, Subresource);

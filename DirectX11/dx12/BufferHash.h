@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "RecordedRangeTypes.h"	// v15.0: the types alone, see there
 #include "ResourceTracker.h"
 
 // Under D3D11 a vertex or index buffer is one resource, hashed from the data
@@ -97,15 +98,111 @@ struct Dx12ListBufferWrites {
 	// By destination and offset, not overlapping: the write that put
 	// there last of those recorded so far, and whether all of it is still
 	// there from this offset on
-	struct Recorded {
-		UINT64 bytes;
-		size_t write;
-		bool whole;
+	typedef Dx12RecordedRange Recorded;
+
+	// Local change 2026-11-20 (v11.2, not upstream): the ranges of a
+	// destination in a sorted vector (RecordedRanges.h) instead of a
+	// std::map, and the destinations kept, with that memory, from one
+	// recording to the next: one counts only while its epoch is
+	// recorded_epoch, which clear() moves on instead of freeing every node
+	// as the lists' Reset did, 0.22% of ZZZ's render thread (CPU sample 4).
+	// Emptied for real once more than RECORDED_KEPT destinations are kept.
+	// Use recorded_of, record_to and any_recorded, not the map itself.
+	struct Destination {
+		UINT epoch = 0;
+		Dx12RecordedRanges ranges;
 	};
-	std::unordered_map<ID3D12Resource*, std::map<UINT64, Recorded>> recorded;
+	std::unordered_map<ID3D12Resource*, Destination> recorded;
+	UINT recorded_epoch = 1;
+	// The destinations of this epoch
+	size_t recorded_live = 0;
+	static const size_t RECORDED_KEPT = 1024;
+
+	// Local change 2026-11-20 (v11.1, not upstream): a bit per slot of the
+	// resources recorded to, set by record_to and cleared with the epoch,
+	// so that the per-draw questions about a resource the list never wrote
+	// (Dx12ListWroteBuffer, Dx12FindListBufferHash) skip the map's find,
+	// which was 0.28% of ZZZ's render thread (CPU sample 4). A bit set by
+	// another resource of the same slot only costs that find again. v11.2:
+	// 1024 bits instead of 256, as some of the finds left were for those.
+	UINT64 recorded_slots[16] = {};
+	static unsigned recorded_slot(const ID3D12Resource *resource)
+	{
+		return (unsigned)(((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 54);
+	}
+	void note_recorded(const ID3D12Resource *resource)
+	{
+		unsigned slot = recorded_slot(resource);
+
+		recorded_slots[slot >> 6] |= 1ull << (slot & 63);
+	}
+	bool may_have_recorded(const ID3D12Resource *resource) const
+	{
+		unsigned slot = recorded_slot(resource);
+
+		return (recorded_slots[slot >> 6] >> (slot & 63)) & 1;
+	}
+	// local change 2026-11-23 (v13.2): the same for a slot number kept from
+	// recorded_slot(), for whoever remembers resources by it (the draw memo
+	// in DrawPath.cpp). Any number is safe to ask with.
+	bool slot_recorded(unsigned slot) const
+	{
+		return (recorded_slots[(slot >> 6) & (ARRAYSIZE(recorded_slots) - 1)] >> (slot & 63)) & 1;
+	}
+
+	// Whether any copy was recorded since the last clear
+	bool any_recorded() const { return recorded_live != 0; }
+	// The ranges recorded to resource since then, NULL for none
+	const Dx12RecordedRanges* recorded_of(ID3D12Resource *resource) const
+	{
+		if (!recorded_live || !may_have_recorded(resource))
+			return NULL;
+		auto i = recorded.find(resource);
+		return i != recorded.end() && i->second.epoch == recorded_epoch ? &i->second.ranges : NULL;
+	}
+	// Local change 2026-11-21 (v11.5, not upstream): the destination of the
+	// last record_to, as copies come in runs to one buffer: the map's
+	// try_emplace was 0.22% of ZZZ's render thread (CPU sample 7). An
+	// element of an unordered_map stays where it is until it is erased,
+	// which only clear() does, and clear() forgets this too.
+	ID3D12Resource *last_dst = NULL;
+	Destination *last_destination = NULL;
+
+	// For add_write: the ranges of dst, emptied first if they are of an
+	// earlier recording
+	Dx12RecordedRanges& record_to(ID3D12Resource *dst)
+	{
+		// Noted and of this epoch already, see below
+		if (dst == last_dst && last_destination)
+			return last_destination->ranges;
+
+		Destination &destination = recorded[dst];
+
+		note_recorded(dst);
+		if (destination.epoch != recorded_epoch) {
+			destination.epoch = recorded_epoch;
+			destination.ranges.clear();
+			recorded_live++;
+		}
+		last_dst = dst;
+		last_destination = &destination;
+		return destination.ranges;
+	}
 
 	bool empty() const { return writes.empty(); }
-	void clear() { writes.clear(); recorded.clear(); }
+	void clear()
+	{
+		writes.clear();
+		last_dst = NULL;	// v11.5, see record_to
+		last_destination = NULL;
+		recorded_live = 0;
+		for (UINT64 &word : recorded_slots)
+			word = 0;
+		if (recorded.size() > RECORDED_KEPT || !++recorded_epoch) {
+			recorded.clear();
+			recorded_epoch = 1;
+		}
+	}
 };
 
 // What is left to hash of an upload when its list is executed, see
