@@ -1,0 +1,86 @@
+# Community build: GitHub builds d3d11.dll from a community-v* branch of this fork
+# and signs where it came from (a build-provenance attestation), so anyone can
+# check that a released d3d11.dll was built from the public code:
+#   gh attestation verify d3d11.dll --repo <owner>/XXMI-Libs-Package-Forked
+# Build steps as in the fork's own release workflow (zip-release.yml, build job).
+# It makes no release and no tag: the files are a workflow artifact.
+
+name: Community build
+
+on:
+  push:
+    branches:
+      - 'community-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    # tools/generate-version.ps1 takes the nearest v[0-9]* tag. The tags this
+    # fork has near these branches are its own release names, which the script
+    # cannot parse, so take the base release's tag from the upstream repository.
+    - name: Fetch the base release tag
+      run: git fetch --no-tags https://github.com/myparsleycat/XXMI-Libs-Package-Forked.git refs/tags/v2.2.0:refs/tags/v2.2.0
+
+    - name: Add MSBuild for VS 2026 to PATH
+      uses: microsoft/setup-msbuild@v3
+      with:
+        vs-version: '[18.12,19.0)'
+
+    - name: Build d3d11.dll and 3dmloader.dll
+      run: >
+        msbuild StereovisionHacks.sln
+        '-target:DirectX11:Rebuild;InjectorLib:Rebuild'
+        -maxCpuCount
+        -property:Configuration=Release
+        -property:Platform=x64
+        -verbosity:minimal
+
+    - name: Stage d3d11.dll and its symbols
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        New-Item -ItemType Directory release | Out-Null
+        Copy-Item -LiteralPath 'x64/Release/d3d11.dll', 'x64/Release/d3d11.pdb' -Destination release
+        Get-FileHash release/* -Algorithm SHA256 | Format-Table Hash, Path -AutoSize | Out-String -Width 200 | Write-Host
+
+    - name: Upload d3d11.dll and its symbols
+      id: upload
+      uses: actions/upload-artifact@v7
+      with:
+        name: d3d11-${{ github.ref_name }}-${{ github.sha }}
+        path: release/
+        if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+
+    steps:
+    - name: Download d3d11.dll and its symbols
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ needs.build.outputs.artifact-id }}
+        path: release
+
+    - name: Generate build provenance
+      uses: actions/attest@v4
+      with:
+        subject-path: release/*
