@@ -239,6 +239,80 @@ namespace Profiling {
 		extern INT64 threshold;
 		extern bool command_detail;
 
+		// Local change 2026-12-05 (v16.4, not upstream): [Logging]
+		// spike_log_light = 1. The log as it is costs frame time itself: a
+		// frame of the dx12 harness took 1.10 to 1.23 times as long with it
+		// on (2026-12-05), nearly all of that in the measurements made for
+		// every draw, descriptor write and hashed upload. With light set
+		// those are off: a Scope measures only a light_category, a
+		// SampledScope nothing, and whatever else is done per draw for the
+		// log asks hot() and not threshold. The log then holds, for each
+		// slow frame, the parts met a few times a frame at most (Present,
+		// ExecuteCommandLists, pipelines, the making of mod resources and
+		// their files, shader work, contended locks, waits for the GPU,
+		// the game's own creation calls), which is what a stutter is
+		// traced by, and the time of what 3DMigoto does per draw is inside
+		// "outside the measured parts" (the hashing of buffer uploads at
+		// ExecuteCommandLists: inside "ExecuteCommandLists, our part").
+		// Not light though they look rare: DX12_RENAME and
+		// DX12_UPLOAD_COPY, as a mod resource that is written for each
+		// draw is renamed and copied each time (ShimDevice.cpp); a rename
+		// that has to make a resource still shows, as DX12_MOD_RESOURCE.
+		// Set by IniHandler before init(); wins over
+		// spike_log_command_detail.
+		// A Scope category that is new upstream is off in light mode until it
+		// is put into light_category (check.sh spike-light fails on a
+		// measurement that still runs more than 20 times a frame). v17: what
+		// his v2.0.0 times without a Scope asks hot() itself, so it is off
+		// too: the waits (WaitTiming.cpp; its hooks are not even installed,
+		// see init) and the GPU times per queue and per ini line
+		// (Dx12GpuTiming.cpp, D3D11GpuTiming.cpp, vk/VkGpuTiming.cpp).
+		extern bool light;
+		// The log is on with every measurement
+		static inline bool hot() { return threshold && !light; }
+		static inline bool light_category(Category category)
+		{
+			switch (category) {
+			case PRESENT_PRE:
+			case PRESENT_CALL:
+			case PRESENT_POST:
+			case SHADER_CREATE:
+			case RESOURCE_CREATE:
+			case DX12_EXECUTE:
+			case DX12_EXECUTE_DRIVER:
+			case DX12_PIPELINE:
+			case DX12_PIPELINE_DRIVER:
+			case DX12_UPLOAD_HASH_COPY:
+			case MOD_RESOURCE_ON_USE:
+			case MOD_SHADER_ON_USE:
+			case MOD_VIDEO_WAIT:
+			case SHADER_CREATE_DRIVER:
+			case SHADER_REGEX:
+			case SHADER_REGEX_CACHE:
+			case SHADER_REGEX_ANALYSIS:
+			case SHADER_REGEX_DRIVER:
+			case CONFIG_RELOAD:
+			case LOCK_WAIT:
+			case DX12_SUBMIT:
+			case DX12_GPU_WAIT:
+			case DX12_MOD_PIPELINE:
+			case DX12_MOD_RESOURCE:
+			case DX12_UPKEEP:
+			case DX12_REACH:
+			case RESOURCE_FILE_READ:
+			case RESOURCE_FILE_SHARE:
+			case DX12_UPLOAD_HASH_FINISH:
+			case DX12_UPLOAD_HASH_RING:
+			// v17, new in his v2.0.0: once for every ExecuteCommandLists, as
+			// DX12_EXECUTE (the transitions and the buffer writes of our part)
+			case DX12_EXECUTE_STATES:
+			case DX12_EXECUTE_WRITES:
+				return true;
+			default:
+				return false;
+			}
+		}
+
 		// A frame is logged for taking threshold_ms, or relative times
 		// the recent average, whichever is given
 		void init(float threshold_ms, float relative, bool detail, const wchar_t *log_dir);
@@ -290,7 +364,8 @@ namespace Profiling {
 		extern volatile LONG reason_counts[NUM_REASONS];
 		static inline void reason(unsigned index, const wchar_t *name)
 		{
-			if (!threshold || index >= NUM_REASONS)
+			// v16.4: counted per draw, so not with spike_log_light
+			if (!hot() || index >= NUM_REASONS)
 				return;
 			reason_names[index] = name;
 			InterlockedIncrement(&reason_counts[index]);
@@ -334,7 +409,8 @@ namespace Profiling {
 				category(category), name(name), id(id), bytes(0)
 			{
 				start.QuadPart = 0;
-				if (threshold) {
+				// v16.4: with spike_log_light only a light_category
+				if (threshold && (!light || light_category(category))) {
 					QueryPerformanceCounter(&start);
 					if (category < FIRST_NESTED)
 						top_level_scopes++;
@@ -403,28 +479,33 @@ namespace Profiling {
 			return x % SAMPLED_INTERVAL == 0;
 		}
 
+		// Local change 2026-11-20 (v11.1, not upstream): what SampledScope
+		// does once the spike log is on, out of line (profiling.cpp), so
+		// that while it is off the scope inlines to a load and a branch.
+		// With the thread_local of sample_this_call and the QPC calls in
+		// the constructor MSVC kept that as a call: 0.19% of ZZZ's render
+		// thread with the spike log off (CPU sample 4, 2026-11-20). The
+		// returned start is 0 for a call that is not sampled.
+		__declspec(noinline) INT64 sampled_start();
+		__declspec(noinline) void sampled_end(Category category, INT64 start);
+
 		// A Scope for calls made thousands of times a frame, where
 		// timing every call would cost more than the call itself:
 		// times one call in SAMPLED_INTERVAL on average.
 		class SampledScope {
-			LARGE_INTEGER start;
+			INT64 start;
 			Category category;
 		public:
-			SampledScope(Category category) : category(category)
+			__forceinline SampledScope(Category category) : category(category)
 			{
-				start.QuadPart = 0;
-				if (threshold && sample_this_call())
-					QueryPerformanceCounter(&start);
+				// v16.4: not with spike_log_light (hot())
+				start = hot() ? sampled_start() : 0;
 			}
 
-			~SampledScope()
+			__forceinline ~SampledScope()
 			{
-				LARGE_INTEGER end;
-
-				if (start.QuadPart) {
-					QueryPerformanceCounter(&end);
-					add_sampled(category, end.QuadPart - start.QuadPart);
-				}
+				if (start)
+					sampled_end(category, start);
 			}
 		};
 

@@ -38,40 +38,49 @@ struct Dx12DescriptorSlot {
 	UINT8 dimension;
 };
 
+// local change 2026-11-20 (v10.7): the slot a byte offset into the heap is at,
+// by a shift where the descriptor size allows (see mIncrementShift)
+static inline UINT64 Dx12HeapSlotOf(const Dx12DescriptorHeap *heap, UINT64 bytes)
+{
+	return heap->mIncrementShift != 0xFF ? bytes >> heap->mIncrementShift : bytes / heap->mIncrement;
+}
+
 #ifdef _WIN64
 
 // Returns the records of count descriptors starting at a handle the game got
 // from a heap proxy, or NULL.
 static inline Dx12DescriptorSlot* Dx12SlotsFromCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT count)
 {
-	Dx12DescriptorHeap *heap;
-	UINT64 slot;
+	const Dx12HeapEntry *heap;
+	Dx12DescriptorSlot *slots;
+	UINT64 bytes, slot;
 
 	if ((handle.ptr >> DX12_HEAP_TAG_SHIFT) != DX12_HEAP_HANDLE_TAG)
 		return NULL;
 
-	heap = dx12_heap_proxies[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
-	if (!heap || !heap->mSlots)
+	// v11.6: from the heap's entry, one load, see Dx12HeapEntry
+	heap = &dx12_heap_entries[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
+	slots = heap->slots;
+	if (!slots)
 		return NULL;
 
-	slot = (handle.ptr & (((SIZE_T)1 << DX12_HEAP_OFFSET_BITS) - 1)) / heap->mIncrement;
-	if (slot + count > heap->mCount)
+	bytes = handle.ptr & (((SIZE_T)1 << DX12_HEAP_OFFSET_BITS) - 1);
+	slot = heap->shift != 0xFF ? bytes >> heap->shift : bytes / heap->increment;
+	if (slot + count > heap->count)
 		return NULL;
 
-	return &heap->mSlots[slot];
+	return &slots[slot];
 }
 
 // The handle a number of descriptors after one the game got from a heap proxy
 static inline D3D12_CPU_DESCRIPTOR_HANDLE Dx12AdvanceCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT descriptors)
 {
-	Dx12DescriptorHeap *heap;
-
 	if ((handle.ptr >> DX12_HEAP_TAG_SHIFT) != DX12_HEAP_HANDLE_TAG)
 		return handle;
 
-	heap = dx12_heap_proxies[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
-	if (heap)
-		handle.ptr += (SIZE_T)descriptors * heap->mIncrement;
+	// v11.6: from the heap's entry, see Dx12HeapEntry (increment 0 = no proxy)
+	handle.ptr += (SIZE_T)descriptors
+		* dx12_heap_entries[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)].increment;
 	return handle;
 }
 
@@ -98,20 +107,36 @@ static inline Dx12DescriptorSlot* Dx12SlotFromGpuHandle(Dx12DescriptorHeap *heap
 	if (!heap || !heap->mSlots || !heap->mGpuStart || handle < heap->mGpuStart)
 		return NULL;
 
-	slot = (handle - heap->mGpuStart) / heap->mIncrement + index;
+	slot = Dx12HeapSlotOf(heap, handle - heap->mGpuStart) + index;
 	if (slot >= heap->mCount)
 		return NULL;
 
 	return &heap->mSlots[slot];
 }
 
-void Dx12ShadowConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+// local change 2026-11-22 (v11.16): true if dest has a record, which then
+// holds all of the CBV's description (see Dx12DescriptorHeap::mMirror)
+bool Dx12ShadowConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void Dx12ShadowShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void Dx12ShadowUnorderedAccessView(ID3D12Resource *resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void Dx12ShadowRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void Dx12ShadowDepthStencilView(ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
-// The handles are the ones the game passed, before Dx12OrigCpuHandle
-void Dx12ShadowCopyDescriptors(UINT dest_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dest_ranges, const UINT *dest_sizes,
-		UINT src_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_ranges, const UINT *src_sizes);
+// The handles are the ones the game passed, before Dx12OrigCpuHandle.
+// local change 2026-11-20 (v10.8): a copy of descriptors in two steps, so that
+// the records it copies are on their way from memory while the driver copies
+// the descriptors themselves: Fetch before the driver's CopyDescriptors,
+// Finish after it, with the same ranges (see DescriptorShadow.cpp).
+// v11.4: 32 (was 64), for a smaller CopyDescriptors frame; a copy with more
+// source ranges takes the one-by-one loop, as one with more than 64 did
+static const UINT DX12_SHADOW_FETCHED_RANGES = 32;
+struct Dx12ShadowCopy {
+	// Where each source range's records are, NULL for a range not wholly in
+	// a heap we know; not filled in for more ranges than this
+	Dx12DescriptorSlot *src_slots[DX12_SHADOW_FETCHED_RANGES];
+};
+void Dx12ShadowCopyDescriptorsFetch(Dx12ShadowCopy *copy, UINT src_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_ranges,
+		const UINT *src_sizes);
+void Dx12ShadowCopyDescriptorsFinish(const Dx12ShadowCopy *copy, UINT dest_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dest_ranges,
+		const UINT *dest_sizes, UINT src_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_ranges, const UINT *src_sizes);
 void Dx12ShadowCopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src);

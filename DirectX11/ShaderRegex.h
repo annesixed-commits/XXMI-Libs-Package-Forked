@@ -276,3 +276,8 @@ extern std::vector<ShaderRegexGroup*> shader_regex_group_index;
 // This hash is of all ShaderRegex sections and is used to determine if a
 // cached shader is still valid and to avoid discarding regex patched shaders:
 extern uint32_t shader_regex_hash;
+// local change 2026-11-23 (v13.1, not upstream): the same over the same
+// settings and sections, but with the version and commit strings of the build
+// that first wrote DXIL patch cache files (v12.3) in place of this build's.
+// For those files alone: see DXIL_PATCH_REVISION in dx12/DxilPatch.cpp.
+extern uint32_t shader_regex_dxil_cache_hash;

@@ -22,6 +22,7 @@ bool shader_regex_d3d_groups;
 bool shader_regex_dxil_groups;
 std::vector<ShaderRegexGroup*> shader_regex_group_index;
 uint32_t shader_regex_hash;
+uint32_t shader_regex_dxil_cache_hash;	// local change 2026-11-23 (v13.1), see ShaderRegex.h
 
 // The outcome of ShaderRegex analysis for one shader hash, kept in memory so
 // that a config reload which leaves the ShaderRegex sections alone, or a

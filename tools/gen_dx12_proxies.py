@@ -44,6 +44,8 @@ CLASSES = {
         'CreateCommandList', 'CreateCommandList1',
         'CreateDescriptorHeap', 'CopyDescriptors', 'CopyDescriptorsSimple',
         'MakeResident', 'Evict', 'EnqueueMakeResident', 'SetResidencyPriority',
+        # local change 2026-11-23 (v13.4): counted, see Dx12NoteHeap in ResourceTracker.cpp
+        'CreateHeap', 'CreateHeap1',
         'CreateCommittedResource', 'CreateCommittedResource1', 'CreateCommittedResource2',
         'CreateCommittedResource3', 'CreatePlacedResource', 'CreatePlacedResource1',
         'CreatePlacedResource2', 'CreateReservedResource', 'CreateReservedResource1',

@@ -1,3 +1,5 @@
+// local change 2026-12-05 (v17): every test of the spike log's threshold in this file is hot()
+// (= threshold && !light, profiling.h): with [Logging] spike_log_light nothing here runs.
 #include "D3D11GpuTiming.h"
 
 #include <initializer_list>
@@ -76,7 +78,7 @@ void collect(ID3D11DeviceContext *context)
 D3D11FrameActionsGpuTiming::D3D11FrameActionsGpuTiming(ID3D11Device *device, ID3D11DeviceContext *context) :
 	context(context), timed(false)
 {
-	if (!Profiling::Spike::threshold || !device || !context)
+	if (!Profiling::Spike::hot() || !device || !context)
 		return;
 	if (frames_device != device && !make_queries(device))
 		return;

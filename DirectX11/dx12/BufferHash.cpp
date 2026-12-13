@@ -6,6 +6,7 @@
 
 #include "Dx12CommandQueue.h"
 #include "HashDump.h"
+#include "RecordedRanges.h"	// v15.0: its functions are used here only, see RecordedRangeTypes.h
 #include "TextureHash.h"
 #include "../globals.h"
 #include "../profiling.h"
@@ -57,16 +58,24 @@ static std::multimap<UINT64, MovedRange> pending_moves;
 // See Dx12BufferHashStamp. A counter per 64 KiB of a resource that is counted
 // up by what is written there, shared with whatever else hashes to it, and
 // one per resource for what covers too many of those to count them all up.
+// local change 2026-11-22 (v11.15): 8192 of them (64 KB) rather than 65536
+// (512 KB, all of a core's L2): every draw reads those of its buffers, at
+// random, and missed the cache doing so (CPU sample 9 at their busy spot:
+// 0.28% of the render thread on that load in Dx12BufferHashStamp, 0.21% on
+// the same counters in draw_memo_holds). A game writes a few buffers a
+// frame, so a counter more often shared only now and then has a draw look
+// its buffers up again, which finds them as they were.
 const UINT STAMP_SHIFT = 16;
 const UINT64 STAMP_MAX_SPAN = 16;
-static volatile LONG64 range_stamps[65536];
+const UINT RANGE_STAMP_BITS = 13;
+static volatile LONG64 range_stamps[1 << RANGE_STAMP_BITS];
 static volatile LONG64 resource_stamps[1024];
 
 static volatile LONG64* range_stamp(ID3D12Resource *resource, UINT64 granule)
 {
 	UINT64 hash = ((UINT64)(uintptr_t)resource ^ (granule * 0x9e3779b97f4a7c15ull)) * 0xff51afd7ed558ccdull;
 
-	return &range_stamps[hash >> 48];
+	return &range_stamps[hash >> (64 - RANGE_STAMP_BITS)];
 }
 
 static volatile LONG64* resource_stamp(ID3D12Resource *resource)
@@ -82,6 +91,49 @@ static volatile LONG resources_with_ranges[4096];
 static volatile LONG* with_ranges(ID3D12Resource *resource)
 {
 	return &resources_with_ranges[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 52];
+}
+
+// Local change 2026-11-21 (v11.3, not upstream): each thread's last finds in
+// buffer_ranges, good while the map stamp of the resource's slot is what it was
+// before the find: an element of an unordered_map stays where it is until it
+// is erased, and the one place that erases (Dx12ForgetBufferHashes) counts the
+// stamp up with the lock held exclusively, the lock whoever uses buffer_ranges
+// holds. (v15.0: the map was named ranges up to upstream f2f6528d.)
+// Only finds that found something are kept. The finds were 0.36% of ZZZ's
+// render thread (CPU sample 4: write_range, write_placed, Dx12FindBufferHash).
+// v11.4: 1024 stamps and 256 entries (were 4096 and 1024): CPU sample 7 had
+// these finds down but CopyDescriptors' entry up by as much, which looks like
+// the bigger tables pushing the render thread's other data out of the cache.
+static volatile LONG64 map_stamps[1024];
+
+static volatile LONG64* map_stamp(ID3D12Resource *resource)
+{
+	return &map_stamps[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 54];
+}
+
+struct RangesCacheEntry {
+	ID3D12Resource *resource;
+	LONG64 stamp;
+	std::map<UINT64, BufferRange> *map;
+};
+static const UINT RANGES_CACHE_BITS = 8;
+static thread_local RangesCacheEntry ranges_cache[1 << RANGES_CACHE_BITS];
+
+// With the lock held: the ranges of the resource, NULL for none
+static std::map<UINT64, BufferRange>* find_ranges(ID3D12Resource *resource)
+{
+	RangesCacheEntry *cached = &ranges_cache[(((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 40) & ((1 << RANGES_CACHE_BITS) - 1)];
+	LONG64 stamp = *map_stamp(resource);
+
+	if (cached->resource == resource && cached->stamp == stamp)
+		return cached->map;
+	auto i = buffer_ranges.find(resource);
+	if (i == buffer_ranges.end())
+		return NULL;
+	cached->resource = resource;
+	cached->stamp = stamp;
+	cached->map = &i->second;
+	return &i->second;
 }
 
 // With the lock held, so that whoever finds the stamp unchanged afterwards
@@ -140,6 +192,11 @@ uint32_t Dx12BufferDescHash(const Dx12BufferHash *hash, UINT bind_flags)
 // With the lock held
 static std::map<UINT64, BufferRange>& ranges_of(ID3D12Resource *resource)
 {
+	// v11.3: found from the thread's cache where it can be, see find_ranges
+	std::map<UINT64, BufferRange> *found = find_ranges(resource);
+
+	if (found)
+		return *found;
 	auto inserted = buffer_ranges.try_emplace(resource);
 
 	if (inserted.second)
@@ -236,13 +293,13 @@ static void note_move(Dx12BufferWrite *write)
 static bool write_placed(const Dx12BufferWrite *write, ID3D12CommandQueue *queue, UINT64 order)
 {
 	UINT64 at = write->dst_offset, end = write->dst_offset + write->bytes;
-	auto map = buffer_ranges.find(write->dst);
+	std::map<UINT64, BufferRange> *map = find_ranges(write->dst);	// v11.3
 
-	if (map == buffer_ranges.end())
+	if (!map)
 		return false;
-	auto first = map->second.lower_bound(at), i = first;
+	auto first = map->lower_bound(at), i = first;
 	for (; at < end; ++i) {
-		if (i == map->second.end() || i->first != at || i->second.version != write->version)
+		if (i == map->end() || i->first != at || i->second.version != write->version)
 			return false;
 		at += i->second.bytes;
 	}
@@ -257,17 +314,17 @@ static bool write_placed(const Dx12BufferWrite *write, ID3D12CommandQueue *queue
 // get one
 static bool hash_under(const Dx12BufferWrite *write)
 {
-	auto map = buffer_ranges.find(write->dst);
+	std::map<UINT64, BufferRange> *map = find_ranges(write->dst);	// v11.3
 
-	if (map == buffer_ranges.end())
+	if (!map)
 		return false;
-	auto i = map->second.lower_bound(write->dst_offset);
-	if (i != map->second.begin()) {
+	auto i = map->lower_bound(write->dst_offset);
+	if (i != map->begin()) {
 		auto previous = std::prev(i);
 		if (previous->first + previous->second.bytes > write->dst_offset && (previous->second.valid || previous->second.pending))
 			return true;
 	}
-	for (; i != map->second.end() && i->first < write->dst_offset + write->bytes; ++i) {
+	for (; i != map->end() && i->first < write->dst_offset + write->bytes; ++i) {
 		if (i->second.valid || i->second.pending)
 			return true;
 	}
@@ -444,7 +501,8 @@ static void hash_upload_scoped(Dx12BufferWrite *write, INT64 *hash_ticks)
 {
 	LARGE_INTEGER start = {}, end;
 
-	if (Profiling::Spike::threshold)
+	// v16.4: hot(), was threshold (once for every hashed upload: not with spike_log_light)
+	if (Profiling::Spike::hot())
 		QueryPerformanceCounter(&start);
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_BUFFER_HASH, L"bytes", write->bytes);
@@ -622,30 +680,17 @@ void Dx12AbandonBufferWrites(Dx12ListBufferWrites *writes)
 // What the list's draws recorded after it read there, see Dx12ListBufferWrites
 static void add_write(Dx12ListBufferWrites *list, Dx12BufferWrite *write)
 {
-	std::map<UINT64, Dx12ListBufferWrites::Recorded> &map = list->recorded[write->dst];
-	UINT64 start = write->dst_offset, end = write->dst_offset + write->bytes;
-	auto i = map.lower_bound(start);
-
-	if (i != map.begin() && std::prev(i)->first + std::prev(i)->second.bytes > start)
-		--i;
-	while (i != map.end() && i->first < end) {
-		UINT64 at = i->first, after = i->first + i->second.bytes;
-		Dx12ListBufferWrites::Recorded earlier = i->second;
-
-		i = map.erase(i);
-		if (at < start)
-			map[at] = { start - at, earlier.write, false };
-		if (after > end)
-			map[end] = { after - end, earlier.write, false };
-	}
-	map[start] = { write->bytes, list->writes.size(), true };
+	// v11.2: the std::map code that was here, on the destination's sorted
+	// vector, see RecordedRanges.h
+	dx12_record_range(list->record_to(write->dst), write->dst_offset, write->bytes, list->writes.size());
 	list->writes.push_back(std::move(*write));
 }
 
 void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src,
 		UINT64 src_offset, UINT64 bytes)
 {
-	Dx12ResourceInfo dst_info, src_info;
+	// local change 2026-11-20 (v10.7): the basics only, see ResourceTracker.h
+	Dx12ResourceBasics dst_info, src_info;
 	Dx12BufferWrite write = { dst, dst_offset, bytes, NULL, src_offset, dx12_frame };
 	uint32_t hash;
 	bool placed = false, hashed;
@@ -655,7 +700,7 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_BUFFER_HASH, L"bytes", bytes);
 
-	if (!Dx12GetResourceInfo(src, &src_info) || !Dx12GetResourceInfo(dst, &dst_info)) {
+	if (!Dx12GetResourceBasics(src, &src_info) || !Dx12GetResourceBasics(dst, &dst_info)) {
 		InterlockedIncrement64(&dx12_buffer_stats.untracked);
 		return;
 	}
@@ -672,7 +717,7 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		add_write(writes, &write);
 		return;
 	}
-	if (src_offset > src_info.desc.Width || bytes > src_info.desc.Width - src_offset) {
+	if (src_offset > src_info.width || bytes > src_info.width - src_offset) {
 		InterlockedIncrement64(&dx12_buffer_stats.out_of_bounds);
 		return;
 	}
@@ -746,10 +791,10 @@ bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash 
 		return false;
 
 	AcquireSRWLockShared(&lock);
-	auto i = buffer_ranges.find(resource);
-	if (i != buffer_ranges.end()) {
-		auto range = i->second.find(offset);
-		if (range != i->second.end() && range->second.valid) {
+	std::map<UINT64, BufferRange> *map = find_ranges(resource);	// v11.3
+	if (map) {
+		auto range = map->find(offset);
+		if (range != map->end() && range->second.valid) {
 			hash->bytes = range->second.bytes;
 			hash->data_hash = range->second.data_hash;
 			hash->frame = range->second.frame;
@@ -763,39 +808,32 @@ bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash 
 
 bool Dx12ListWroteBuffer(const Dx12ListBufferWrites *writes, ID3D12Resource *resource, UINT64 offset, UINT64 bytes)
 {
-	if (!writes || writes->recorded.empty())
-		return false;
-	auto map = writes->recorded.find(resource);
-	if (map == writes->recorded.end())
-		return false;
-	auto i = map->second.lower_bound(offset);
-	if (i != map->second.end() && i->first < offset + bytes)
-		return true;
-	return i != map->second.begin() && std::prev(i)->first + std::prev(i)->second.bytes > offset;
+	// v11.2: the ranges are in a sorted vector, see RecordedRanges.h
+	const Dx12RecordedRanges *ranges = writes ? writes->recorded_of(resource) : NULL;
+
+	return ranges && dx12_ranges_overlap(*ranges, offset, bytes);
 }
 
 bool Dx12FindListBufferHash(const Dx12ListBufferWrites *writes, ID3D12Resource *resource, UINT64 offset, Dx12BufferHash *hash, bool *own)
 {
-	*own = false;
-	if (writes && !writes->recorded.empty()) {
-		auto map = writes->recorded.find(resource);
-		if (map != writes->recorded.end()) {
-			auto i = map->second.upper_bound(offset);
-			if (i != map->second.begin() && std::prev(i)->first + std::prev(i)->second.bytes > offset) {
-				const Dx12ListBufferWrites::Recorded &recorded = std::prev(i)->second;
-				const Dx12BufferWrite &write = writes->writes[recorded.write];
+	// v11.2: the ranges are in a sorted vector, see RecordedRanges.h
+	const Dx12RecordedRanges *ranges = writes ? writes->recorded_of(resource) : NULL;
+	const Dx12RecordedEntry *range = ranges ? dx12_range_at(*ranges, offset) : NULL;
 
-				// As the copy was recorded: one from the GPU's
-				// memory has no hash until it is executed
-				*own = true;
-				if (std::prev(i)->first != offset || !recorded.whole || write.src || !write.hashed)
-					return false;
-				hash->bytes = write.bytes;
-				hash->data_hash = write.data_hash;
-				hash->frame = write.frame;
-				return true;
-			}
-		}
+	*own = false;
+	if (range) {
+		const Dx12ListBufferWrites::Recorded &recorded = range->second;
+		const Dx12BufferWrite &write = writes->writes[recorded.write];
+
+		// As the copy was recorded: one from the GPU's
+		// memory has no hash until it is executed
+		*own = true;
+		if (range->first != offset || !recorded.whole || write.src || !write.hashed)
+			return false;
+		hash->bytes = write.bytes;
+		hash->data_hash = write.data_hash;
+		hash->frame = write.frame;
+		return true;
 	}
 	if (!Dx12FindBufferHash(resource, offset, hash))
 		return false;
@@ -856,6 +894,10 @@ void Dx12ForgetBufferHashes(ID3D12Resource *resource)
 	if (buffer_ranges.erase(resource)) {
 		InterlockedDecrement(with_ranges(resource));
 		InterlockedIncrement64(resource_stamp(resource));
+		// v11.3, see find_ranges. v13.0 (2026-11-23): like the dev's
+		// resource_stamp above (c9212913), only when an entry was erased:
+		// without one no thread has a pointer to it in its ranges_cache.
+		InterlockedIncrement64(map_stamp(resource));
 	}
 	ReleaseSRWLockExclusive(&lock);
 }

@@ -17,6 +17,7 @@ cases="0||bar low
 3||square
 4||square
 5||bar low
+5|links=1|bar low
 6||bar low
 7|second|bar low second
 8|drawfirst|low
@@ -78,7 +79,14 @@ cases="0||bar low
 57|second|bar low second
 58|second|bar low second
 59|skinmotion second|moved||59
-59|skinmotion second|moved-second-bone"
+59|skinmotion second|moved-second-bone
+61||bar low|green
+62|place|bar low"
+# Mode 5 with links=1 has a new vertex shader linked at every present from frame
+# 10 on, as while a game loads: the older mod's mesh has to stay the mod's
+# through those. Its skinned buffer is always the same one, which keeps the hash
+# it was given, so this does not show what a game's rotating skinned buffers
+# make of skinning starting over at each link (v11.13).
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -93,6 +101,19 @@ cases="0||bar low
 # Mode 9's weights are copied from GPU buffers whose data has a hash, which a
 # copy carries since the D3D12 shim follows them, so the square is the mod's;
 # the second mesh, of as many vertices, must stay the game's.
+# Mode 61 (local change 2026-12-09, h2; 28 until v3.0.1 took 27-60: the case
+# line 61||bar low|green above)
+# is mode 13 with only ps = tint.hlsl in its [CustomShaderTint]: the game's
+# vertex shader draws the mod's mesh the loader skinned, and the custom shader
+# gives only the pixel shader, which has to be green. The game's draw shaders
+# are DXIL (build.bat compiles draw.hlsl with dxc.exe; skin.cpp's D3DCompile
+# is for the links=N pipelines only), so the loader compiles tint.hlsl again
+# with DXC (add_dxil): the path of an HLSL ps, not that of a compiled .dxil or
+# .dxbc file.
+# Mode 62 (local, v19.1; 27 until his v3.0.1 took 27-60) copies vb0 and then vs-cb0 (a root constant buffer
+# with place) in its ...IB section, in the order of Alice's legA section: its
+# draw has to be made. v19.0 failed the section at the second copy and drew
+# nothing.
 
 spots() {
 	# skin.exe output -> the names of the spots drawn

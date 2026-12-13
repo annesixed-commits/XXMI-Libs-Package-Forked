@@ -37,6 +37,12 @@
 # Modes 51 and 52 bind the IB through a resource reference and resolve the UV slot at runtime.
 # Mode 53 declares the same output capacity with a different element count and stride.
 # Mode 60 adds unmatched IB and output hashes to mode 27.
+# mode 61 (local change 2026-12-09, h2; 28 until v3.0.1 took 27-60): mode 13 with only ps = tint.hlsl in [CustomShaderTint], no vs line: the
+#          game's vertex shader draws the mod's mesh the loader skinned, and the custom shader gives only the pixel
+#          shader. The game's draw shaders are DXIL (build.bat compiles draw.hlsl with dxc.exe), so the loader
+#          compiles tint.hlsl again with DXC (add_dxil): an HLSL ps, not a compiled .dxil or .dxbc file
+# mode 62 (local, v19.1; 27 until his v3.0.1 took 27-60): mode 0 whose ...IB section copies vb0 and then vs-cb0, in the order of Alice's legA
+#          section (AliceMod body.ini 285-286); requires skin.exe place, so that the game's draws read a b0
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 candidate_fanout = mode == 60
@@ -129,7 +135,7 @@ filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
-      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',
+      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26, 61, 62) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',  # local change 2026-12-09 (h2): 61 as 13
       V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
       count, (V + 63) // 64))
 
@@ -573,6 +579,16 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ''')
 
+if mode == 62:
+    # local, v19.1: copy the draw's skinned vb0, then a constant buffer of the game (Alice's legA, body.ini
+    # 285-286). v19.0 failed the whole section at the second copy and dropped its drawindexed: nothing drawn.
+    path = os.path.join(out, 'skin.ini')
+    ini = open(path).read().replace('ib = ResourceSkinIB\n', '''ib = ResourceSkinIB
+ResourceTest62VB = copy vb0
+ResourceTest62CB = copy vs-cb0 unless_null
+''')
+    open(path, 'w').write(ini + '\n[ResourceTest62VB]\n\n[ResourceTest62CB]\n')
+
 if mode == 22:
     path = os.path.join(out, 'skin.ini')
     ini = open(path).read() + '\n[TextureOverrideSkinBlend]\nhash = 69bfccb7\n'
@@ -623,7 +639,7 @@ handling = skip
 hash = %08x
 ''' % vlr)
 
-if mode in (13, 14, 15):
+if mode in (13, 14, 15, 61):  # local change 2026-12-09 (h2): 61 as 13, its vs line taken out below
     open(os.path.join(out, 'tint.hlsl'), 'w').write('''Texture1D<float4> IniParams : register(t120);
 cbuffer Tint : register(b13) { float4 tint; };
 #ifdef VERTEX_SHADER
@@ -669,3 +685,8 @@ ps-t0 = null
 ResourceSaved = ref ps-t0
 ps-t0 = ref ResourceSaved''')
         open(path, 'w').write(ini + '\n[ResourceSaved]\n')
+    elif mode == 61:
+        # local change 2026-12-09 (h2): [CustomShaderTint] without its vs line, see the head of this file
+        path = os.path.join(out, 'skin.ini')
+        ini = open(path).read().replace('[CustomShaderTint]\nvs = tint.hlsl\n', '[CustomShaderTint]\n')
+        open(path, 'w').write(ini)

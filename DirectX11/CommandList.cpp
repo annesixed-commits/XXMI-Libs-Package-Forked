@@ -314,7 +314,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 	// list a game runs, and the call and the string it would name are then
 	// pure overhead on each command of the list:
 	const bool profile_commands = Profiling::mode == Profiling::Mode::TOP_COMMANDS;
-	const bool spike_commands = Profiling::Spike::threshold && dx12_shim;
+	// local change 2026-12-05 (v16.4): hot(), was threshold (the line is read for the name of a slow
+	// rename and, since his v2.0.0, for the GPU time by ini line: neither is measured with
+	// spike_log_light). v20: read once per list here, as his v2.2.0 does with threshold.
+	const bool spike_commands = Profiling::Spike::hot() && dx12_shim;
 
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
 		bool presentation_owned = false;
@@ -1953,52 +1956,83 @@ bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandLis
 
 	command_list = command_list->ResolveCommandList();
 
+	// local change 2026-11-21 (v11.7): one virtual call per command says
+	// which kind it is, in place of the dynamic_cast chain that tried the
+	// kinds in turn (see CommandChecksKind). Same results: each kind is what
+	// the matching cast accepted, and a null entry fails as it did.
 	for (auto &command : command_list->commands) {
 		CommandListCommand *cmd = command.get();
 
-		if (IfCommand *branch = dynamic_cast<IfCommand*>(cmd)) {
-			if (!if_only_checks_texture_overrides(branch, slots, depth))
+		if (!cmd)
+			return false;
+		switch (cmd->checks_kind()) {
+		case CommandChecksKind::IF:
+			if (!if_only_checks_texture_overrides(static_cast<IfCommand*>(cmd), slots, depth))
 				return false;
-		} else if (ShaderResourceBatch *batch = dynamic_cast<ShaderResourceBatch*>(cmd)) {
+			break;
+		case CommandChecksKind::SHADER_RESOURCE_BATCH:
 			// The optimiser folds an if/elif/else chain that drives
 			// one slot into a batch, so judge each by the chain it
 			// was folded from. A plain binding fails as it would
 			// outside a batch:
-			for (auto &op : batch->operations) {
-				auto folded = dynamic_cast<ConditionalSlotCopyOperation*>(op.get());
-				IfCommand *branch = folded ? dynamic_cast<IfCommand*>(folded->source_if.get()) : NULL;
+			for (auto &op : static_cast<ShaderResourceBatch*>(cmd)->operations) {
+				ConditionalSlotCopyOperation *folded = op && op->checks_kind() == CommandChecksKind::CONDITIONAL_SLOT_COPY
+					? static_cast<ConditionalSlotCopyOperation*>(op.get()) : NULL;
+				CommandListCommand *source = folded ? folded->source_if.get() : NULL;
+				IfCommand *branch = source && source->checks_kind() == CommandChecksKind::IF
+					? static_cast<IfCommand*>(source) : NULL;
 
 				if (!branch || !if_only_checks_texture_overrides(branch, slots, depth))
 					return false;
 			}
-		} else if (RunExplicitCommandList *run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
+			break;
+		case CommandChecksKind::RUN_EXPLICIT: {
+			RunExplicitCommandList *run = static_cast<RunExplicitCommandList*>(cmd);
 			if (!run->command_list_section
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->command_list, slots, depth + 1)
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->post_command_list, slots, depth + 1))
 				return false;
-		} else if (RunLinkedCommandList *linked = dynamic_cast<RunLinkedCommandList*>(cmd)) {
+			break;
+		}
+		case CommandChecksKind::RUN_LINKED: {
+			RunLinkedCommandList *linked = static_cast<RunLinkedCommandList*>(cmd);
 			if (!linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
 				return false;
-		} else if (CheckTextureOverrideCommand *check = dynamic_cast<CheckTextureOverrideCommand*>(cmd)) {
-			if (!note_checked_slot(check, slots))
+			break;
+		}
+		case CommandChecksKind::CHECK_TEXTURE_OVERRIDE:
+			if (!note_checked_slot(static_cast<CheckTextureOverrideCommand*>(cmd), slots))
 				return false;
-		} else if (CheckTextureOverrideBatch *batch = dynamic_cast<CheckTextureOverrideBatch*>(cmd)) {
-			for (auto &merged : batch->checks) {
+			break;
+		case CommandChecksKind::CHECK_TEXTURE_OVERRIDE_BATCH:
+			for (auto &merged : static_cast<CheckTextureOverrideBatch*>(cmd)->checks) {
 				if (!note_checked_slot(merged.command.get(), slots))
 					return false;
 			}
-		} else if (VariableAssignment *variable = dynamic_cast<VariableAssignment*>(cmd)) {
+			break;
+		case CommandChecksKind::VARIABLE_ASSIGNMENT: {
+			VariableAssignment *variable = static_cast<VariableAssignment*>(cmd);
 			if (!note_assignment(variable->var, -1, NULL, &variable->expression, 0, slots))
 				return false;
-		} else if (ParamOverride *param = dynamic_cast<ParamOverride*>(cmd)) {
+			break;
+		}
+		case CommandChecksKind::PARAM_OVERRIDE: {
+			ParamOverride *param = static_cast<ParamOverride*>(cmd);
 			if (!note_assignment(NULL, param->param_idx, param->param_component, &param->expression, 0, slots))
 				return false;
-		} else if (ConstantAssignmentBatch *constants = dynamic_cast<ConstantAssignmentBatch*>(cmd)) {
-			for (auto &constant : constants->assignments) {
+			break;
+		}
+		case CommandChecksKind::CONSTANT_ASSIGNMENT_BATCH:
+			for (auto &constant : static_cast<ConstantAssignmentBatch*>(cmd)->assignments) {
 				if (!note_assignment(constant.var, constant.param_idx, constant.param_component, NULL, constant.val, slots))
 					return false;
 			}
-		} else if (!dynamic_cast<CommandPlaceholder*>(cmd) && !dynamic_cast<FrameAnalysisDumpCommand*>(cmd)) {
+			break;
+		case CommandChecksKind::IGNORED:
+			break;
+		default:
+			// Anything else, a ConditionalSlotCopyOperation outside a
+			// batch included, as before
 			return false;
 		}
 	}
@@ -3196,6 +3230,7 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	const D3D_SHADER_MACRO *macros = NULL;
 	wstring *source = NULL;
 	FILETIME timestamp = {};
+	CompiledFile *compiled_file = NULL;	// local change 2026-12-09 (h2): the stage's entry of compiled
 
 	LogInfo("  %cs=%S\n", type, filename);
 
@@ -3205,36 +3240,42 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 			macros = vs_macros;
 			source = &vs_source;
 			vs_override = true;
+			compiled_file = &compiled[0];	// local change 2026-12-09 (h2)
 			break;
 		case 'h':
 			ppBytecode = &hs_bytecode;
 			macros = hs_macros;
 			source = &hs_source;
 			hs_override = true;
+			compiled_file = &compiled[1];	// local change 2026-12-09 (h2)
 			break;
 		case 'd':
 			ppBytecode = &ds_bytecode;
 			macros = ds_macros;
 			source = &ds_source;
 			ds_override = true;
+			compiled_file = &compiled[2];	// local change 2026-12-09 (h2)
 			break;
 		case 'g':
 			ppBytecode = &gs_bytecode;
 			macros = gs_macros;
 			source = &gs_source;
 			gs_override = true;
+			compiled_file = &compiled[3];	// local change 2026-12-09 (h2)
 			break;
 		case 'p':
 			ppBytecode = &ps_bytecode;
 			macros = ps_macros;
 			source = &ps_source;
 			ps_override = true;
+			compiled_file = &compiled[4];	// local change 2026-12-09 (h2)
 			break;
 		case 'c':
 			ppBytecode = &cs_bytecode;
 			macros = cs_macros;
 			source = &cs_source;
 			cs_override = true;
+			compiled_file = &compiled[5];	// local change 2026-12-09 (h2)
 			break;
 		default:
 			// Should not happen
@@ -3283,6 +3324,28 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	}
 	CloseHandle(f);
 
+	// local change 2026-12-09 (h2): a file whose first 4 bytes are "DXBC" is
+	// a compiled shader (DXBC, or DXIL, which comes in the same container)
+	// and becomes the stage's bytecode as it is: no D3DCompile, no .bin cache
+	// file and no compile cache. compiled records which of the two it is, so
+	// that add_dxil never hands it to DXC as HLSL. The *_override flag and
+	// *_source are set above as for HLSL.
+	if (srcDataSize >= 4 && !memcmp(srcData.data(), "DXBC", 4)) {
+		const bool dxil = Dx12BytecodeIsDxil(srcData.data(), srcDataSize);
+
+		hr = D3DCreateBlob(srcDataSize, ppBytecode);
+		if (FAILED(hr)) {
+			LogOverlayW(LOG_WARNING, L"Could not hold compiled shader %ls: 0x%08x\n",
+				strip_long_path_prefix(wpath).c_str(), (unsigned)hr);
+			goto err;
+		}
+		memcpy((*ppBytecode)->GetBufferPointer(), srcData.data(), srcDataSize);
+		*compiled_file = dxil ? CompiledFile::DXIL : CompiledFile::DXBC;
+		LogInfo("    Loaded compiled shader: %S (%s, %u bytes)\n", strip_long_path_prefix(wpath).c_str(),
+			dxil ? "DXIL" : "DXBC", (unsigned)srcDataSize);
+		return false;
+	}
+
 	// TODO: Add #defines for IniParams. Define a macro
 	// for the type of shader, and maybe allow more defines to be specified
 	// in the ini
@@ -3317,6 +3380,9 @@ err:
 // HLSL again with the DirectX Shader Compiler. Cached next to the source like
 // the output of D3DCompile. The shader keeps its DXBC for the pipelines that
 // are, and is given the DXIL as well.
+// local change 2026-12-09 (h2): source is HLSL here. add_dxil does not call
+// this for a stage that compile took from a compiled file (CustomShader::
+// compiled), which DXC would read as HLSL.
 static void compile_dxil(char type, const wstring &source, D3DCompileFlags compile_flags, ID3D11DeviceChild *shader)
 {
 	static const struct {
@@ -3394,22 +3460,61 @@ static void compile_dxil(char type, const wstring &source, D3DCompileFlags compi
 	dxil->Release();
 }
 
+// local change 2026-12-09 (h2): for add_dxil, a graphics stage that compile
+// took from a DXBC file: one log line, then the stage's shader is released
+// and its *_override flag cleared, so that the custom shader binds nothing
+// for the stage (a draw of the game then keeps the game's shader there).
+// Nothing for a stage whose compiled entry is not DXBC.
+template <class Shader>
+static void drop_dxbc_stage(CustomShader::CompiledFile compiled, char type, const wstring &source, Shader **shader, bool *stage_override)
+{
+	if (compiled != CustomShader::CompiledFile::DXBC)
+		return;
+	LogOverlay(LOG_WARNING, "Compiled shader %S is DXBC, which cannot share a pipeline with the game's DXIL shaders: the draw keeps the game's %cs\n",
+		strip_long_path_prefix(source).c_str(), type);
+	if (*shader)
+		(*shader)->Release();
+	*shader = NULL;
+	*stage_override = false;
+}
+
 // Once the game has made a pipeline of DXIL, which it may not have by the time
 // the shaders are first run. A compute shader is dispatched on its own and
 // stays as it is.
+// local change 2026-12-09 (h2): only the stages compiled from HLSL are
+// compiled again with DXC. A stage taken from a DXIL file is DXIL already:
+// its shader was made from those bytes, and with no dxil_form
+// mod_shader_form (dx12/DrawPath.cpp) gives the draw that shader itself. A
+// graphics stage taken from a DXBC file cannot share a pipeline with the
+// game's DXIL shaders and is dropped (drop_dxbc_stage), even without DXC.
+// RunCustomShaderCommand::run reads the *_override flags after substantiate,
+// which calls this, so a dropped stage is not bound from that run on.
 void CustomShader::add_dxil(ID3D11Device *mOrigDevice1)
 {
 	if (dxil_added || !dx12_shim || mOrigDevice1 != static_cast<ID3D11Device*>(dx12_shim->shim_device) || !Dx12GameHasDxilShaders())
 		return;
 	dxil_added = true;
 
+	// local change 2026-12-09 (h2): see above
+	drop_dxbc_stage(compiled[0], 'v', vs_source, &vs, &vs_override);
+	drop_dxbc_stage(compiled[1], 'h', hs_source, &hs, &hs_override);
+	drop_dxbc_stage(compiled[2], 'd', ds_source, &ds, &ds_override);
+	drop_dxbc_stage(compiled[3], 'g', gs_source, &gs, &gs_override);
+	drop_dxbc_stage(compiled[4], 'p', ps_source, &ps, &ps_override);
+
 	if (!Dx12DxcAvailable())
 		return;
-	compile_dxil('v', vs_source, compile_flags, vs);
-	compile_dxil('h', hs_source, compile_flags, hs);
-	compile_dxil('d', ds_source, compile_flags, ds);
-	compile_dxil('g', gs_source, compile_flags, gs);
-	compile_dxil('p', ps_source, compile_flags, ps);
+	// local change 2026-12-09 (h2): compile_dxil for the HLSL stages only
+	if (compiled[0] == CompiledFile::NONE)
+		compile_dxil('v', vs_source, compile_flags, vs);
+	if (compiled[1] == CompiledFile::NONE)
+		compile_dxil('h', hs_source, compile_flags, hs);
+	if (compiled[2] == CompiledFile::NONE)
+		compile_dxil('d', ds_source, compile_flags, ds);
+	if (compiled[3] == CompiledFile::NONE)
+		compile_dxil('g', gs_source, compile_flags, gs);
+	if (compiled[4] == CompiledFile::NONE)
+		compile_dxil('p', ps_source, compile_flags, ps);
 }
 
 static void note_buffer_srv_slots(ID3DBlob *bytecode, UINT64 slots[2])
@@ -3417,6 +3522,16 @@ static void note_buffer_srv_slots(ID3DBlob *bytecode, UINT64 slots[2])
 	ShaderBindings bindings{};
 	if (get_shader_bindings_from_bytecode(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), &bindings))
 		get_buffer_srv_slots(bindings, slots);
+}
+
+// local change 2026-12-09 (h2): one log line for a Create*Shader of
+// substantiate that failed (on a real D3D11 device a DXIL file fails there),
+// with the section, the stage and the HRESULT. Nothing else changes: the
+// stage keeps the NULL shader it is left with and binds that.
+static void note_create_shader(HRESULT hr, const wstring &section, char type)
+{
+	if (FAILED(hr))
+		LogOverlay(LOG_WARNING, "[%S] could not create its %cs: 0x%08x\n", section.c_str(), type, (unsigned)hr);
 }
 
 void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
@@ -3430,42 +3545,48 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 
 	if (vs_bytecode) {
 		note_buffer_srv_slots(vs_bytecode, buffer_srv_slots[0]);
-		mOrigDevice1->CreateVertexShader(vs_bytecode->GetBufferPointer(), vs_bytecode->GetBufferSize(), NULL, &vs);
+		note_create_shader(mOrigDevice1->CreateVertexShader(vs_bytecode->GetBufferPointer(), vs_bytecode->GetBufferSize(), NULL, &vs),
+			command_list.ini_section, 'v');	// local change 2026-12-09 (h2): note_create_shader
 		CleanupShaderMaps(vs);
 		vs_bytecode->Release();
 		vs_bytecode = NULL;
 	}
 	if (hs_bytecode) {
 		note_buffer_srv_slots(hs_bytecode, buffer_srv_slots[1]);
-		mOrigDevice1->CreateHullShader(hs_bytecode->GetBufferPointer(), hs_bytecode->GetBufferSize(), NULL, &hs);
+		note_create_shader(mOrigDevice1->CreateHullShader(hs_bytecode->GetBufferPointer(), hs_bytecode->GetBufferSize(), NULL, &hs),
+			command_list.ini_section, 'h');	// local change 2026-12-09 (h2): note_create_shader
 		CleanupShaderMaps(hs);
 		hs_bytecode->Release();
 		hs_bytecode = NULL;
 	}
 	if (ds_bytecode) {
 		note_buffer_srv_slots(ds_bytecode, buffer_srv_slots[2]);
-		mOrigDevice1->CreateDomainShader(ds_bytecode->GetBufferPointer(), ds_bytecode->GetBufferSize(), NULL, &ds);
+		note_create_shader(mOrigDevice1->CreateDomainShader(ds_bytecode->GetBufferPointer(), ds_bytecode->GetBufferSize(), NULL, &ds),
+			command_list.ini_section, 'd');	// local change 2026-12-09 (h2): note_create_shader
 		CleanupShaderMaps(ds);
 		ds_bytecode->Release();
 		ds_bytecode = NULL;
 	}
 	if (gs_bytecode) {
 		note_buffer_srv_slots(gs_bytecode, buffer_srv_slots[3]);
-		mOrigDevice1->CreateGeometryShader(gs_bytecode->GetBufferPointer(), gs_bytecode->GetBufferSize(), NULL, &gs);
+		note_create_shader(mOrigDevice1->CreateGeometryShader(gs_bytecode->GetBufferPointer(), gs_bytecode->GetBufferSize(), NULL, &gs),
+			command_list.ini_section, 'g');	// local change 2026-12-09 (h2): note_create_shader
 		CleanupShaderMaps(gs);
 		gs_bytecode->Release();
 		gs_bytecode = NULL;
 	}
 	if (ps_bytecode) {
 		note_buffer_srv_slots(ps_bytecode, buffer_srv_slots[4]);
-		mOrigDevice1->CreatePixelShader(ps_bytecode->GetBufferPointer(), ps_bytecode->GetBufferSize(), NULL, &ps);
+		note_create_shader(mOrigDevice1->CreatePixelShader(ps_bytecode->GetBufferPointer(), ps_bytecode->GetBufferSize(), NULL, &ps),
+			command_list.ini_section, 'p');	// local change 2026-12-09 (h2): note_create_shader
 		CleanupShaderMaps(ps);
 		ps_bytecode->Release();
 		ps_bytecode = NULL;
 	}
 	if (cs_bytecode) {
 		note_buffer_srv_slots(cs_bytecode, buffer_srv_slots[5]);
-		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
+		note_create_shader(mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs),
+			command_list.ini_section, 'c');	// local change 2026-12-09 (h2): note_create_shader
 		CleanupShaderMaps(cs);
 		cs_bytecode->Release();
 		cs_bytecode = NULL;
@@ -6372,6 +6493,19 @@ static void group_parenthesis(CommandListSyntaxTree* tree)
 
 #pragma region OperatorTokenization
 
+// local change 2026-11-20 (v10.2): see CommandListOperator::op_kind. Each of
+// these patterns belongs to exactly one DEFINE_OPERATOR below.
+static CommandListOperator::OperatorKind operator_kind_of(const wchar_t *pattern)
+{
+	if (!wcscmp(pattern, L"&&"))
+		return CommandListOperator::OperatorKind::AND;
+	if (!wcscmp(pattern, L"||"))
+		return CommandListOperator::OperatorKind::OR;
+	if (!wcscmp(pattern, L"random"))
+		return CommandListOperator::OperatorKind::RANDOM;
+	return CommandListOperator::OperatorKind::OTHER;
+}
+
 // Expression operator definitions:
 #define DEFINE_OPERATOR(name, operator_pattern, fn) \
 class name##T : public CommandListOperator { \
@@ -6381,7 +6515,7 @@ public: \
 			CommandListOperatorToken &t, \
 			std::shared_ptr<CommandListToken> rhs \
 		) : CommandListOperator(lhs, t, rhs) \
-	{} \
+	{ op_kind = operator_kind_of(L##operator_pattern); } \
 	static const wchar_t* pattern() { return L##operator_pattern; } \
 	float evaluate(float lhs, float rhs) override { return (fn); } \
 }; \
@@ -6425,7 +6559,7 @@ DEFINE_OPERATOR(random_operator,        "random",    random(rhs));
 
 static bool is_deterministic_operator(CommandListOperator *op)
 {
-	return op->rhs && !dynamic_cast<random_operatorT*>(op);
+	return op->rhs && op->op_kind != CommandListOperator::OperatorKind::RANDOM;	// local change 2026-11-20 (v10.2)
 }
 
 // Whether the value depends on nothing but IniParams and global variables, see
@@ -6434,12 +6568,16 @@ static bool is_deterministic_operator(CommandListOperator *op)
 // lets in what the draw call was made with as well.
 static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw)
 {
-	if (CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable)) {
+	// local change 2026-11-20 (v10.2): to_operator() and as_operand in place
+	// of dynamic_cast (same answers; a null one was neither before either)
+	if (!evaluatable)
+		return false;
+	if (CommandListOperator *op = evaluatable->to_operator()) {
 		if (!is_deterministic_operator(op))
 			return false;
 		return (!op->lhs || expression_is_stateless(op->lhs.get(), of_draw)) && expression_is_stateless(op->rhs.get(), of_draw);
 	}
-	if (CommandListOperand *operand = dynamic_cast<CommandListOperand*>(evaluatable)) {
+	if (CommandListOperand *operand = evaluatable->as_operand) {
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::INI_PARAM:
@@ -6568,18 +6706,20 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 		}
 	}
 
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable);
+	// local change 2026-11-20 (v10.2): to_operator() and op_kind in place of
+	// dynamic_cast, the hot spot of this analysis after an area loads
+	CommandListOperator *op = evaluatable->to_operator();
 	if (!op || !is_deterministic_operator(op))
 		return false;
 
 	rhs_known = known_on_game_draw(op->rhs.get(), &rhs_value);
 	lhs_known = op->lhs && known_on_game_draw(op->lhs.get(), &lhs_value);
 
-	if (dynamic_cast<and_operatorT*>(op) && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
+	if (op->op_kind == CommandListOperator::OperatorKind::AND && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
 		*value = 0;
 		return true;
 	}
-	if (dynamic_cast<or_operatorT*>(op) && ((lhs_known && lhs_value) || (rhs_known && rhs_value))) {
+	if (op->op_kind == CommandListOperator::OperatorKind::OR && ((lhs_known && lhs_value) || (rhs_known && rhs_value))) {
 		*value = 1;
 		return true;
 	}
@@ -6595,10 +6735,11 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 // || is known, as that side cannot be the one that decides.
 static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable)
 {
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
+	// local change 2026-11-20 (v10.2): to_operator() and op_kind in place of dynamic_cast
+	CommandListOperator *op = evaluatable ? evaluatable->to_operator() : NULL;
 	float known;
 
-	if (!dynamic_cast<and_operatorT*>(op) && !dynamic_cast<or_operatorT*>(op))
+	if (!op || (op->op_kind != CommandListOperator::OperatorKind::AND && op->op_kind != CommandListOperator::OperatorKind::OR))
 		return evaluatable;
 	if (known_on_game_draw(op->lhs.get(), &known))
 		return undecided_on_game_draw(op->rhs);

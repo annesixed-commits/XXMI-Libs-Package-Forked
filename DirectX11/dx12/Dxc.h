@@ -13,6 +13,11 @@
 
 bool Dx12DxcAvailable();
 
+// local change 2026-11-23 (v12.3): which dxcompiler.dll is loaded (its link
+// time and image size), 0 if none: part of what a DXIL patch cache file was
+// made with, see DxilPatch.cpp.
+UINT64 Dx12DxcIdentity();
+
 // Disassemble and assemble a DXIL container for ShaderRegex patches, then
 // validate and sign the assembled container for D3D12.
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors);

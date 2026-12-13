@@ -29,6 +29,9 @@ static IDxcUtils *utils;
 static IDxcAssembler *dxc_assembler;
 static IDxcValidator *dxc_validator;
 static DxcCreateInstanceProc create_instance;
+// v12.3, see Dx12DxcIdentity. v15.0: dxc_identity (was identity): under C++20 and
+// later std::identity and his using namespace std make the old name ambiguous.
+static UINT64 dxc_identity;
 
 static bool load()
 {
@@ -57,6 +60,13 @@ static bool load()
 		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL\n", path);
 		return false;
 	}
+	{
+		// v12.3, see Dx12DxcIdentity
+		const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER*)dll;
+		const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS*)((const BYTE*)dll + dos->e_lfanew);
+
+		dxc_identity = (UINT64)nt->FileHeader.TimeDateStamp << 32 | nt->OptionalHeader.SizeOfImage;
+	}
 	create = (DxcCreateInstanceProc)GetProcAddress(dll, "DxcCreateInstance");
 	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
 		Dx12DumpNote("*** %S could not be set up: the shaders of mods cannot be compiled to DXIL\n", path);
@@ -71,6 +81,17 @@ static bool load()
 	create_instance = create;
 	Dx12DumpNote("Loaded %S\n", path);
 	return true;
+}
+
+UINT64 Dx12DxcIdentity()
+{
+	UINT64 found;
+
+	// v17: his lock is compiler_lock since v2.0.0 (was lock)
+	AcquireSRWLockExclusive(&compiler_lock);
+	found = load() ? dxc_identity : 0;
+	ReleaseSRWLockExclusive(&compiler_lock);
+	return found;
 }
 
 bool Dx12DxcAvailable()

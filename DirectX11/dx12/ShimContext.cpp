@@ -1301,11 +1301,27 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 	auto *game_list = Dx12ScopePostSkinList(src);
 	if (!game_list)
 		game_list = Dx12ScopePostSkinList(dst);
+	// local change 2026-12-08 (v19.1): once a copy of skinned vertices turned
+	// the scope post-skinning, every later copy went to the game's list, and
+	// one from a buffer of the game that holds no skinned vertices (a constant
+	// buffer, say) failed the scope and dropped all its draws. Alice's legA
+	// section (AliceMod body.ini 285-286) copies vb0 and then vs-cb1. Such a
+	// copy is made as in a scope that never turned post-skinning, on our list
+	// from where the game has the buffer (game_source: the upload memory of
+	// a constant buffer), as up to v18.1. Not into a destination written after
+	// skinning in this frame: our list is executed first, so its copy would
+	// land under that write.
+	if (game_list && src->foreign && !src->skin_va && !Dx12PostSkinWrittenThisFrame(dst))
+		game_list = nullptr;
 	if (game_list && !Dx12ScopePostSkinReady())
 		return;
 	ID3D12Resource *upload = nullptr;
 	UINT64 upload_offset, upload_bytes;
 	if (game_list && src->foreign && !src->skin_va) {
+		// v19.1 + v21: with our guard above, only a destination written after
+		// skinning in this frame gets here. Since his v3.0.1 (afbf6269) such a
+		// copy is made on the game's list from the buffer's upload memory;
+		// up to v20.0 it failed the scope.
 		Dx12ResourceInfo info;
 		if (!src->foreign_va || !Dx12FindBuffer(src->foreign_va, &upload, &upload_offset)
 		    || !Dx12GetResourceInfo(upload, &info) || info.heap_type != D3D12_HEAP_TYPE_UPLOAD

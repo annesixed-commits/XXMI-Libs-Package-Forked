@@ -404,7 +404,10 @@ struct RenameSpike {
 	RenameSpike(UINT64 width, bool keep_contents, size_t spares_before) :
 		width(width), keep_contents(keep_contents), spares_before(spares_before)
 	{
-		if (Profiling::Spike::threshold)
+		// local change 2026-12-05 (v16.4): hot(), was threshold. A
+		// resource written for each draw is renamed each time (see
+		// below), so this is not for spike_log_light.
+		if (Profiling::Spike::hot())
 			QueryPerformanceCounter(&start);
 	}
 
