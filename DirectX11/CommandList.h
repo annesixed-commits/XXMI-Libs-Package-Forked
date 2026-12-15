@@ -146,6 +146,28 @@ public:
 
 enum class ResourceCopyTargetType : uint32_t;
 
+// local change 2026-11-21 (v11.7): what CommandListOnlyChecksTextureOverrides()
+// makes of a command. It used to find out with a chain of up to eleven
+// dynamic_casts per command. On D3D12 it runs for every pipeline whose filter
+// is out of date, and every new ShaderRegex link of a game shader puts all of
+// them out of date (CPU sample 8, a fight on v11.6: those casts were 0.6% of
+// the render thread). A subclass inherits the kind of its base, which is the
+// class that a dynamic_cast to the base accepted.
+enum class CommandChecksKind : unsigned char {
+	OTHER,				// anything else: the list does more than check
+	IGNORED,			// CommandPlaceholder, FrameAnalysisDumpCommand
+	IF,				// IfCommand, ElseIfCommand
+	SHADER_RESOURCE_BATCH,		// ShaderResourceBatch and its two kinds
+	RUN_EXPLICIT,			// RunExplicitCommandList
+	RUN_LINKED,			// RunLinkedCommandList
+	CHECK_TEXTURE_OVERRIDE,		// CheckTextureOverrideCommand
+	CHECK_TEXTURE_OVERRIDE_BATCH,	// CheckTextureOverrideBatch
+	VARIABLE_ASSIGNMENT,		// VariableAssignment
+	PARAM_OVERRIDE,			// ParamOverride
+	CONSTANT_ASSIGNMENT_BATCH,	// ConstantAssignmentBatch
+	CONDITIONAL_SLOT_COPY,		// ConditionalSlotCopyOperation (checked inside a batch only)
+};
+
 class CommandListCommand {
 public:
 	wstring ini_line;
@@ -184,6 +206,8 @@ public:
 	virtual void run(CommandListState*) = 0;
 	virtual bool optimise(HackerDevice *device) { return false; }
 	virtual bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) { return false; }
+	// local change 2026-11-21 (v11.7), see CommandChecksKind
+	virtual CommandChecksKind checks_kind() const { return CommandChecksKind::OTHER; }
 };
 
 enum class VariableFlags {
@@ -387,6 +411,7 @@ extern ExplicitCommandListSections explicitCommandListSections;
 
 class RunExplicitCommandList : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::RUN_EXPLICIT; }	// v11.7
 	ExplicitCommandListSection *command_list_section;
 	bool run_pre_and_post_together;
 
@@ -406,6 +431,7 @@ public:
 // whatever it is you are using it for.
 class RunLinkedCommandList : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::RUN_LINKED; }	// v11.7
 	CommandList *link;
 
 	RunLinkedCommandList(CommandList *link) :
@@ -495,7 +521,17 @@ public:
 	ID3DBlob *vs_bytecode, *hs_bytecode, *ds_bytecode;
 	ID3DBlob *gs_bytecode, *ps_bytecode, *cs_bytecode;
 	// The HLSL those were compiled from, for compiling again to DXIL or SPIR-V
+	// local change 2026-12-09 (h2): or a compiled file (see compiled), which
+	// add_dxc_shaders and prepare_dxc_shaders never hand to DXC as HLSL.
 	wstring vs_source, hs_source, ds_source, gs_source, ps_source, cs_source;
+	// local change 2026-12-09 (h2): for each stage, by Dx12ShaderStage (vs,
+	// ps, gs, hs, ds, cs; v23: his ShaderCompiler.cpp works by that index):
+	// NONE when its file is HLSL (or there is none), else what compile took
+	// as it is from a file whose first 4 bytes are "DXBC" (the container of
+	// DXBC and of DXIL): DXIL when it has a DXIL part (Dx12BytecodeIsDxil),
+	// DXBC when not.
+	enum class CompiledFile : UINT8 { NONE, DXBC, DXIL };
+	CompiledFile compiled[6] = {};
 
 	int blend_override;
 	D3D11_BLEND_DESC blend_desc;
@@ -870,6 +906,16 @@ public:
 	void CopyHashStateFrom(const CustomResource &src);
 	ResourceHandleInfo* GetHandleInfo();
 	void Substantiate(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags);
+	// local change 2026-12-14 (v23.1): makes a texture file's resource before
+	// its first use (dx12/ResourcesAhead.cpp); true if it was made. On failure
+	// the section is as it was, so first use tries again.
+	bool SubstantiateAhead(ID3D11Device *mOrigDevice);
+	// local change 2026-12-14 (v23.1): set by SubstantiateAhead, cleared at
+	// the first real use (Substantiate)
+	bool made_ahead = false;
+	// bind_flags / misc_flags as parsed, kept by SubstantiateAhead while made_ahead
+	D3D11_BIND_FLAG parsed_bind_flags = (D3D11_BIND_FLAG)0;
+	D3D11_RESOURCE_MISC_FLAG parsed_misc_flags = (D3D11_RESOURCE_MISC_FLAG)0;
 	void OverrideBufferDesc(D3D11_BUFFER_DESC *desc);
 	void OverrideTexDesc(D3D11_TEXTURE1D_DESC *desc);
 	void OverrideTexDesc(D3D11_TEXTURE2D_DESC *desc);
@@ -1879,6 +1925,7 @@ private:
 // sequential meaning.
 class ShaderResourceBatch : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::SHADER_RESOURCE_BATCH; }	// v11.7
 	wchar_t shader_type = L'\0';
 	unsigned first_slot = 0;
 	unsigned count = 0;
@@ -1928,6 +1975,7 @@ struct ConditionalSlotBranch {
 // the copy belongs to the branch, and the batch groups by BatchTarget().
 class ConditionalSlotCopyOperation : public ResourceCopyOperation {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::CONDITIONAL_SLOT_COPY; }	// v11.7
 	BatchDirection direction = BatchDirection::Bind;
 	std::vector<ConditionalSlotBranch> branches;
 	// The chain this was folded from, held for two reasons:
@@ -2074,6 +2122,7 @@ public:
 // tokens and are later transformed into evaluatable operators and operands
 // that inherit from this class.
 class CommandListOperand;
+class CommandListOperator;
 
 enum class StaticEvaluation {
 	CONSTANT,
@@ -2087,6 +2136,12 @@ public:
 	// to read a constant or a variable without a call, see
 	// evaluate_operand_or_call():
 	CommandListOperand *as_operand = NULL;
+
+	// local change 2026-11-20 (v10.2): the object itself where it is an
+	// operator, for the draw-filter analysis (known_on_game_draw and its
+	// helpers in CommandList.cpp) in place of dynamic_cast, which cost ~9%
+	// of the render thread for ~2 s after an area loaded (CPU sample):
+	virtual CommandListOperator *to_operator() { return NULL; }
 
 	virtual ~CommandListEvaluatable() {}; // Because C++
 
@@ -2162,6 +2217,14 @@ public:
 	std::shared_ptr<CommandListToken> rhs_tree;
 	std::shared_ptr<CommandListEvaluatable> lhs;
 	std::shared_ptr<CommandListEvaluatable> rhs;
+
+	// local change 2026-11-20 (v10.2): which of the operators the
+	// draw-filter analysis treats specially this is, set once by
+	// DEFINE_OPERATOR from its pattern, in place of dynamic_cast to
+	// and_operatorT / or_operatorT / random_operatorT (see to_operator):
+	enum class OperatorKind : unsigned char { OTHER, AND, OR, RANDOM };
+	OperatorKind op_kind = OperatorKind::OTHER;
+	CommandListOperator *to_operator() override { return this; }
 
 	CommandListOperator(
 			std::shared_ptr<CommandListToken> lhs,
@@ -2437,6 +2500,7 @@ public:
 
 class ParamOverride : public AssignmentCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::PARAM_OVERRIDE; }	// v11.7
 	int param_idx;
 	float DirectX::XMFLOAT4::*param_component;
 
@@ -2452,6 +2516,7 @@ public:
 
 class VariableAssignment : public AssignmentCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::VARIABLE_ASSIGNMENT; }	// v11.7
 	CommandListVariable *var;
 
 	VariableAssignment() :
@@ -2471,6 +2536,7 @@ public:
 // out side by side in here are read in a single pass.
 class ConstantAssignmentBatch : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::CONSTANT_ASSIGNMENT_BATCH; }	// v11.7
 	struct Assignment {
 		// Variable to assign, or NULL for the ini param below:
 		CommandListVariable *var;
@@ -2507,6 +2573,7 @@ public:
 
 class IfCommand : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::IF; }	// v11.7
 	CommandListExpression expression;
 	// What is left of expression to be a guard of, see
 	// CommandListOnlyChecksTextureOverrides()
@@ -2545,6 +2612,7 @@ public:
 
 class CommandPlaceholder : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::IGNORED; }	// v11.7
 	void run(CommandListState*) override;
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
 };
@@ -2553,6 +2621,7 @@ class ElsePlaceholder : public CommandPlaceholder {
 
 class CheckTextureOverrideCommand : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::CHECK_TEXTURE_OVERRIDE; }	// v11.7
 	// For processing command lists in TextureOverride sections:
 	ResourceCopyTarget target;
 	bool run_pre_and_post_together;
@@ -2586,6 +2655,7 @@ public:
 // with one XXGetShaderResources / IAGetVertexBuffers call for the lot.
 class CheckTextureOverrideBatch : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::CHECK_TEXTURE_OVERRIDE_BATCH; }	// v11.7
 	// One call into DirectX, filling count entries from first_binding on:
 	struct Fetch {
 		ResourceCopyTargetType type;
@@ -2741,6 +2811,7 @@ public:
 
 class FrameAnalysisDumpCommand : public CommandListCommand {
 public:
+	CommandChecksKind checks_kind() const override { return CommandChecksKind::IGNORED; }	// v11.7
 	ResourceCopyTarget target;
 	wstring target_name;
 	FrameAnalysisOptions analyse_options;

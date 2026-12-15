@@ -8,6 +8,7 @@
 #include "DrawPath.h"
 #include "FrameBoundary.h"
 #include "PresentTimeline.h"
+#include "ResourcesAhead.h"	// local change 2026-12-14 (v23.1)
 #include "ShimContext.h"
 #include "ShimDevice.h"
 #include "ShimObjects.h"
@@ -546,7 +547,13 @@ void FrameReloadConfig()
 	config_generation++;
 	invalidate_replay();
 	invalidate_snapshot();
-	if (!ReloadConfig(dx12_shim->hacker_device))
+	// local change 2026-12-14 (v23.1): the queue of textures to make ahead is
+	// dropped before the config changes under it and built again (at the next
+	// pump) after a load that succeeded, see ResourcesAhead.h
+	ResourcesAheadConfigReloading();
+	const bool reloaded = ReloadConfig(dx12_shim->hacker_device);
+	ResourcesAheadConfigReloaded(reloaded);
+	if (!reloaded)
 		return;
 	// Vulkan's pipeline filters also retain expressions from the previous command lists.
 	Dx12DrawPathConfigReloaded();
@@ -640,6 +647,10 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);
 		if (new_frame) {
+			// local change 2026-12-14 (v23.1): before the original Present, so that the
+			// work comes out of a frame limiter's sleep in it; see ResourcesAhead.h
+			if (!dx12_mods_disabled && !ShimNative())
+				ResourcesAheadPump();
 			if (!dx12_mods_disabled)
 				CustomShader::prepare_dxc_shaders();
 			presenting->prepare_pipelines();

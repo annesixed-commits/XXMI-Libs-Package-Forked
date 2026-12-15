@@ -125,6 +125,9 @@ struct Compilation {
 	std::shared_ptr<ShaderCache::Write> pending;
 	std::weak_ptr<ShimShader> dxil_form;
 	bool reusable = false;
+	// local change 2026-12-09 (h2, v23: moved here with his compile): what
+	// compile_shader took as it is from a compiled file, see CustomShader::compiled
+	CustomShader::CompiledFile compiled = CustomShader::CompiledFile::NONE;
 
 	uint64_t bytes() const
 	{
@@ -269,6 +272,22 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request, unsig
 	ShaderStats::dxc_source_read.elapsed(read_start);
 	if (!loaded)
 		return {};
+
+	// local change 2026-12-09 (h2, v23: moved here from his old
+	// CustomShader::compile): for compile (Kind::DXBC), a file whose first 4
+	// bytes are "DXBC" is a compiled shader (DXBC, or DXIL, which comes in the
+	// same container) and becomes the stage's bytecode as it is: no FXC, no
+	// cache file and no entry here. compiled records which of the two it is,
+	// so that add_dxc_shaders and prepare_dxc_shaders never hand it to DXC as
+	// HLSL. No bytecode when D3DCreateBlob fails (compile logs it).
+	if (request.kind == Kind::DXBC && source.size() >= 4 && !memcmp(source.data(), "DXBC", 4)) {
+		auto result = std::make_shared<Compilation>();
+		result->compiled = Dx12BytecodeIsDxil(source.data(), source.size())
+			? CustomShader::CompiledFile::DXIL : CustomShader::CompiledFile::DXBC;
+		if (SUCCEEDED(D3DCreateBlob(source.size(), result->bytecode.GetAddressOf())))
+			memcpy(result->bytecode->GetBufferPointer(), source.data(), source.size());
+		return result;
+	}
 
 	std::shared_ptr<Job> job;
 	for (;;) {
@@ -417,6 +436,25 @@ static void attach_dxc(const wstring &source, D3DCompileFlags flags, ID3D11Devic
 	}
 	ShimShaderOf(shader)->dxil_form = std::move(dxil);
 }
+
+// local change 2026-12-09 (h2, v23: moved here with his add_dxc_shaders): a
+// graphics stage that compile took from a DXBC file, on D3D12 with the game's
+// DXIL shaders: one log line, then the stage's shader is released and its
+// *_override flag cleared, so that the custom shader binds nothing for the
+// stage (a draw of the game then keeps the game's shader there). Nothing for
+// a stage whose compiled entry is not DXBC.
+template <class Shader>
+static void drop_dxbc_stage(CustomShader::CompiledFile compiled, char type, const wstring &source, Shader **shader, bool *stage_override)
+{
+	if (compiled != CustomShader::CompiledFile::DXBC)
+		return;
+	LogOverlay(LOG_WARNING, "Compiled shader %S is DXBC, which cannot share a pipeline with the game's DXIL shaders: the draw keeps the game's %cs\n",
+		strip_long_path_prefix(source).c_str(), type);
+	if (*shader)
+		(*shader)->Release();
+	*shader = NULL;
+	*stage_override = false;
+}
 }
 
 void CustomShader::prepare_dxc_shaders()
@@ -460,6 +498,8 @@ void CustomShader::prepare_dxc_shaders()
 			auto index = Dx12ShaderStage(&stage - stages);
 			if (!(shader->*stage.bytecode) || (native ? index == DX12_STAGE_HS || index == DX12_STAGE_DS : index == DX12_STAGE_CS))
 				continue;
+			if (shader->compiled[index] != CustomShader::CompiledFile::NONE)
+				continue;	// local change 2026-12-09 (h2, v23): a compiled file is not HLSL
 			schedule({shader->*stage.source, index, kind, UINT(shader->compile_flags), G->recursive_include, directory});
 		}
 	}
@@ -509,6 +549,20 @@ bool CustomShader::compile(char type, const wchar_t *filename, const wstring &na
 		LogOverlayW(LOG_WARNING, L"Shader not found: %ls\n", strip_long_path_prefix(source).c_str());
 		return true;
 	}
+	// local change 2026-12-09 (h2, v23: moved here with his compile): a
+	// compiled file, see compile_shader. The *_override flag and *_source are
+	// set above as for HLSL.
+	if (result->compiled != CompiledFile::NONE) {
+		if (!result->bytecode) {
+			LogOverlayW(LOG_WARNING, L"Could not hold compiled shader %ls\n", strip_long_path_prefix(source).c_str());
+			return true;
+		}
+		compiled[stage - stages] = result->compiled;
+		LogInfo("    Loaded compiled shader: %S (%s, %u bytes)\n", strip_long_path_prefix(source).c_str(),
+			result->compiled == CompiledFile::DXIL ? "DXIL" : "DXBC", (unsigned)result->bytecode->GetBufferSize());
+		result->bytecode.CopyTo(&(this->*stage->bytecode));
+		return false;
+	}
 	if (result->messages) {
 		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
 		LogOverlay(LOG_NOTICE, "%*s\n", (int)result->messages->GetBufferSize(), (char*)result->messages->GetBufferPointer());
@@ -523,21 +577,46 @@ bool CustomShader::compile(char type, const wchar_t *filename, const wstring &na
 }
 
 // A D3D12 game may create its first DXIL pipeline after a mod shader has already run.
+// local change 2026-12-09 (h2, v23: moved here from add_dxil): only the stages
+// compiled from HLSL are compiled again with DXC. A stage taken from a DXIL
+// file is DXIL already: its shader was made from those bytes, and with no
+// dxil_form mod_shader_form (dx12/DrawPath.cpp) gives the draw that shader
+// itself. On D3D12 a graphics stage taken from a DXBC file cannot share a
+// pipeline with the game's DXIL shaders and is dropped (drop_dxbc_stage),
+// even without DXC. RunCustomShaderCommand::run reads the *_override flags
+// after substantiate, which calls this, so a dropped stage is not bound from
+// that run on. Vulkan (ShimNative): a compiled stage is neither dropped nor
+// given SPIR-V (untested).
 void CustomShader::add_dxc_shaders(ID3D11Device *device)
 {
 	if (dxc_added || !dx12_shim || device != static_cast<ID3D11Device*>(dx12_shim->shim_device)
 	    || (!ShimNative() && !Dx12GameHasDxilShaders()))
 		return;
 	dxc_added = true;
+	// local change 2026-12-09 (h2): see above
+	if (!ShimNative()) {
+		drop_dxbc_stage(compiled[DX12_STAGE_VS], 'v', vs_source, &vs, &vs_override);
+		drop_dxbc_stage(compiled[DX12_STAGE_HS], 'h', hs_source, &hs, &hs_override);
+		drop_dxbc_stage(compiled[DX12_STAGE_DS], 'd', ds_source, &ds, &ds_override);
+		drop_dxbc_stage(compiled[DX12_STAGE_GS], 'g', gs_source, &gs, &gs_override);
+		drop_dxbc_stage(compiled[DX12_STAGE_PS], 'p', ps_source, &ps, &ps_override);
+	}
 	if (!Dx12DxcAvailable())
 		return;
-	attach_dxc(vs_source, compile_flags, vs);
-	attach_dxc(gs_source, compile_flags, gs);
-	attach_dxc(ps_source, compile_flags, ps);
+	// local change 2026-12-09 (h2): attach_dxc for the HLSL stages only
+	if (compiled[DX12_STAGE_VS] == CompiledFile::NONE)
+		attach_dxc(vs_source, compile_flags, vs);
+	if (compiled[DX12_STAGE_GS] == CompiledFile::NONE)
+		attach_dxc(gs_source, compile_flags, gs);
+	if (compiled[DX12_STAGE_PS] == CompiledFile::NONE)
+		attach_dxc(ps_source, compile_flags, ps);
 	if (ShimNative()) {
-		attach_dxc(cs_source, compile_flags, cs);
+		if (compiled[DX12_STAGE_CS] == CompiledFile::NONE)
+			attach_dxc(cs_source, compile_flags, cs);
 	} else {
-		attach_dxc(hs_source, compile_flags, hs);
-		attach_dxc(ds_source, compile_flags, ds);
+		if (compiled[DX12_STAGE_HS] == CompiledFile::NONE)
+			attach_dxc(hs_source, compile_flags, hs);
+		if (compiled[DX12_STAGE_DS] == CompiledFile::NONE)
+			attach_dxc(ds_source, compile_flags, ds);
 	}
 }

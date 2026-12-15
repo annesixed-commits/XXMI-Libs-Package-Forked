@@ -13,11 +13,8 @@
 class Dx12Device;
 class Dx12DescriptorSpan;
 
-struct Dx12Transition {
-	ID3D12Resource *resource;
-	UINT subresource;
-	LONG state;
-};
+// v11.2: the same three fields as before, see Dx12ApplyTransitions
+typedef Dx12StateChange Dx12Transition;
 
 struct Dx12RootConstant {
 	UINT parameter, offset, value;

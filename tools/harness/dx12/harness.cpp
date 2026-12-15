@@ -13,6 +13,7 @@
 //             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
+//             (local) [tablecbv] [multicopy[=2]] [late=N] [heaps=N] [pages=N [pages-early] [pages-late] [pages-gap=N] [pages-zeroed] [pages-mb=N]] [test secondmip]
 //             [scene=file [slot=vb0] [appear=N]]
 //             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
 //             [preload=file.dll]
@@ -27,13 +28,76 @@
 //   capture=N,...  report pictures at these zero-based frames without BMP files
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
 //   sync=N      signal the test runner before frame N and wait for input
+//   burn=N,MS   (local, v17.1: check.sh spike-cpu) as pause=N,MS, but the thread that presents
+//               runs a busy loop for MS milliseconds instead of sleeping, so that the
+//               spike log's CPU line has a slow frame in which the render thread ran
+//   pause-spin  (local, v17.1: check.sh spike-cpu) with pause=N,MS: another thread runs a
+//               busy loop for the MS milliseconds this one sleeps, a slow frame in which
+//               the render thread waited while the process was busy
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
+//   fake-key=VK    (local change 2026-12-08, h1: check.sh framedump-shaders) VK reads as held
+//                  down to d3d11.dll at frames keyframe and keyframe+1: its import of
+//                  GetAsyncKeyState is pointed at the harness's, which asks the real one
+//                  about every other key. For the key bindings, which input.cpp polls with
+//                  GetAsyncKeyState once a present: a key=VK press is up again by then, and
+//                  a locked desktop reads every key as up. Sends no key to the desktop. Also
+//                  writes rootsig.bin, what the scene's root signature was created from.
+//   compile-ps=FILE.hlsl  (local change 2026-12-09, h2: check.sh compiled-ps-file and
+//                  compiled-dxbc-in-dxil) a test tool: compiles the pixel shader main of FILE
+//                  (no #include) to FILE without its extension + .dxil (ps_6_0 through the
+//                  dxcompiler.dll next to the harness, with -HV 2016 -O3 -D PIXEL_SHADER= as
+//                  the loader compiles a ps with DXC by default, and -Qstrip_reflect, so no STAT
+//                  part, as in the game's shaders) and + .dxbc (ps_5_0 through D3DCompile with
+//                  PIXEL_SHADER and optimization level 3, as the loader compiles a ps by
+//                  default), prints both sizes on one line and exits 0, before any device is
+//                  made or d3d11.dll loaded
+//   game-vs=FILE game-ps=FILE  (local change 2026-12-09, h2: check.sh game-skin-ps) a test
+//                  tool: a pipeline made of the two compiled shader files as they are, drawn
+//                  once a frame (from frame 1) on the scene's list after the scene, with 3 of
+//                  an index buffer whose CRC32C hash is GAME_IB_HASH (5ca1ab1e). Its input
+//                  layout comes from the VS's input signature (float inputs only, one vertex
+//                  buffer, zeros), its root signature from the reflection of the two files
+//                  (dxcompiler.dll next to the harness): root CBVs b0..bmax (zeros), a table of
+//                  the VS's t registers, one of the PS's, static samplers for the PS's s
+//                  registers. Each t register has a null view of its kind, but for the PS's t7
+//                  when it is a Texture2DArray (an 8x8 RGBA8 array of 2) and its t8 when it is a
+//                  Texture2D (a 24x24 R32_TYPELESS texture viewed as R32_FLOAT). Files with a
+//                  root signature of their own (RTS0) are refused. Prints the FNV-1 hashes of
+//                  the two files, as the loader hashes shaders, and the index buffer's hash
 //   preload=file.dll  loads that DLL from the harness's folder before
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
 //   uploads, churn the buffers handed out from the upload ring each frame
+//   heaps=N        N heaps made each frame and let go of BACK_BUFFERS frames later, as
+//                  churn does with buffers (local, v13.4: check.sh allocs)
+//   pages=N        N upload heaps a frame as the game's allocator makes them (4 MB,
+//                  CREATE_NOT_ZEROED, a placed buffer in each, written, copied from, read
+//                  again PAGE_HOLD (12) frames later and let go; local, v13.5: check.sh pool);
+//                  pages are held PAGE_HOLD (12) frames;
+//                  pages-early: the last page of a frame gives its heap up as soon as its
+//                  buffer is made. ONLY with the loader's pool on, whose own reference then
+//                  keeps the heap: without it that is for D3D12 to allow or not;
+//                  pages-late: the first page of a frame gets its buffer 8 frames after its
+//                  heap, so a heap is held with nothing in it across presents;
+//                  pages-gap=N: fail if a heap that was let go comes back sooner than N
+//                  frames later. ONLY with the pool on: without it a new heap may land at
+//                  an old address;
+//                  pages-zeroed (v16.1): the heaps are made with heap flags 0 (zeroed, as the
+//                  game 3.4 makes them) in place of CREATE_NOT_ZEROED; each holder also writes
+//                  a stamp near the start, the middle and the end of its heap, and a heap that
+//                  CreateHeap returns is read back BEFORE anything is written into it: the first,
+//                  middle and last 256 bytes and every stamp's place must read zero, else
+//                  "FAILED page zero" (check.sh pool-zero);
+//                  pages-mb=N: the heap's size in MB (default 4; 64 is the game's shape)
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
+//   multicopy[=2]  (2026-12-03) each draw's table filled by ONE ID3D12Device::CopyDescriptors
+//                  call, the way the game does (one destination range, two with
+//                  rootsig11-gap), in place of the CopyDescriptorsSimple calls; same
+//                  sources and destinations, so the same picture. Source ranges of ONE
+//                  descriptor (sizes NULL); multicopy=2: the first two sources, which
+//                  are adjacent, as one range of 2 (not with rootsig11-gap), the sizes
+//                  given. Prints "multicopy: <n> CopyDescriptors calls" at the end
 //   video          a 1080p texture written whole every frame
 //   planes=N       new textures for the Y, U and V planes of a video (A8, 800x600
 //                  and twice 400x300) every N frames, uploaded whole once each
@@ -52,6 +116,8 @@
 //                  executes before the draw; bundle-draws: the draw in it too;
 //                  bundle-initial: the pipeline state given to the bundle's
 //                  Reset in place of a SetPipelineState in it
+//   tablecbv       a CBV in the pixel shaders' table, created in the shader visible
+//                  heap for each draw, with a colour of the mesh's (see table_cbv)
 //   threads=1      passes after the first recorded on a thread of their own
 //   generated=N    N more presents after each frame's, without draws, as frame
 //                  generation adds, from frame GENERATED_FROM on: the present
@@ -74,6 +140,8 @@
 //   move, evict    with test: see move_test and evict_test below
 //   lowmip         with test: see lowmip_test below
 //   decay          the meshes' buffers left to D3D12's state decay, see decay below
+//   secondmip      with test: see secondmip_test below
+//   late=N         every N frames a pipeline made again, see late_every
 //   scene=file     the parts of real mods (cpu/dx12.sh); appear=N: a mod at a time
 //                  for N frames, CYCLES=N in the environment repeats them,
 //                  STEADY profiles the steady frames in place of the first ones
@@ -124,6 +192,13 @@ static const UINT VERTICES = 24, INDICES = 36;
 static const UINT MAX_DYNAMIC_UPLOADS = 256;
 static UINT DYNAMIC_UPLOADS = 60;
 static UINT churn = 1;
+static UINT heap_churn;
+static UINT page_churn;
+static bool page_early;
+static bool page_late;
+static UINT page_gap;
+static bool page_zeroed;	// v16.1
+static UINT page_mb = 4;	// v16.1
 // rereach=K: every 8 frames the index buffers of K plain meshes are written
 // again with the order of a triangle flipped, which makes the shim work out
 // how far they reach once more (small buffers a game writes over and over)
@@ -131,6 +206,15 @@ static UINT rereach;
 // contend: a thread makes and releases big committed resources the whole
 // time, as a game streaming in its world does
 static bool contend;
+// late=N: every N frames one of the pipelines is made again (in turn), with a
+// pixel shader of the same picture but a new hash, the way a game makes
+// pipelines in play. Its vertex shader is the one linked to the [ShaderRegex]
+// sections already, so the shim looks at its first draws; it links the new
+// pixel shader to the sections for those at the present after them. The
+// filter of that pipeline has to be worked out again then, those of the other
+// pipelines are to be kept (DrawPath.cpp, filter_holds). The pipeline it
+// replaces is left alive, as lists in flight may still use it.
+static UINT late_every;
 static std::atomic<bool> contend_stop;
 static UINT generated_presents;
 const UINT GENERATED_FROM = 100;
@@ -257,6 +341,16 @@ static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // COMMON once its list is executed: the draws promote them from there, and
 // the buffers written again later go from COMMON
 static bool decay;
+// secondmip (with test, 2026-11-21, v11.14): texture TEST_SECONDMIP is four
+// times the size of the others with a second mip level, which alone is
+// uploaded with the scene, its top mip only at frame SECONDMIP_TOP_FRAME, as
+// ZZZ uploads a texture's second mip a few frames before the top mip.
+// case/secondmip.ini skips the draws with the texture of half the size whose
+// top mip that second mip is, as a mod's ...1024 section does: hidden before
+// that frame (the second mip's hash stands in, TextureHash.cpp
+// second_mip_uploaded), drawn after it, once the top mip's hash replaced it.
+static bool secondmip_test;
+static const UINT TEST_SECONDMIP = 45, SECONDMIP_SIZE = TEXTURE_SIZE * 4, SECONDMIP_TOP_FRAME = 300;
 static BYTE test_vb[VERTICES * 12], test_other_vb[VERTICES * 12];
 static UINT test_texels[TEXTURE_SIZE * TEXTURE_SIZE];
 static const UINT RING_VBS = 30;
@@ -373,6 +467,48 @@ static UINT current_frame;
 static ID3D12GraphicsCommandList *lists[2];
 static const UINT64 RING_BYTES = 8 << 20;
 static UINT GPU_HEAP_DESCRIPTORS = 65536;
+
+// local change 2026-12-08 (h1): fake-key=VK, see the options above
+static UINT fake_key, fake_key_frame;
+static SHORT (WINAPI *real_get_async_key_state)(int vkey);
+
+static SHORT WINAPI fake_get_async_key_state(int vkey)
+{
+	if ((UINT)vkey == fake_key && current_frame >= fake_key_frame && current_frame - fake_key_frame < 2)
+		return (SHORT)0x8000;
+	return real_get_async_key_state(vkey);
+}
+
+// Points module's import of GetAsyncKeyState from user32.dll at fake_get_async_key_state. False if it has none.
+static bool hook_get_async_key_state(HMODULE module)
+{
+	BYTE *base = (BYTE*)module;
+	const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+	const IMAGE_DATA_DIRECTORY *directory = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	const IMAGE_IMPORT_DESCRIPTOR *import;
+	DWORD protection;
+
+	if (!directory->VirtualAddress)
+		return false;
+	for (import = (const IMAGE_IMPORT_DESCRIPTOR*)(base + directory->VirtualAddress); import->Name; import++) {
+		if (_stricmp((const char*)base + import->Name, "user32.dll") || !import->OriginalFirstThunk)
+			continue;
+		const IMAGE_THUNK_DATA *name = (const IMAGE_THUNK_DATA*)(base + import->OriginalFirstThunk);
+		IMAGE_THUNK_DATA *slot = (IMAGE_THUNK_DATA*)(base + import->FirstThunk);
+		for (; name->u1.AddressOfData; name++, slot++) {
+			if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)
+			    || strcmp((const char*)((const IMAGE_IMPORT_BY_NAME*)(base + name->u1.AddressOfData))->Name, "GetAsyncKeyState"))
+				continue;
+			if (!VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), PAGE_READWRITE, &protection))
+				return false;
+			real_get_async_key_state = (SHORT (WINAPI*)(int))slot->u1.Function;
+			slot->u1.Function = (ULONG_PTR)fake_get_async_key_state;
+			VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), protection, &protection);
+			return true;
+		}
+	}
+	return false;
+}
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -543,6 +679,20 @@ static bool early_depth;
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
 static bool root_constants;
+// tablecbv (2026-11-22, for the shim's v11.16): the pixel shaders scale their
+// colour by a tint of the mesh's read through a CBV at the end of their table
+// (b2), created in the shader visible heap for every draw as an engine does.
+// The shim does not have those CBVs in its mirror of the heap: a table it
+// copies for a mod has them created from its records, and one missing or
+// wrong there changes the picture.
+static bool table_cbv;
+// multicopy (2026-12-03, for the PGO training, see the option list at the top):
+// the tables filled by one CopyDescriptors call each; multi_copy_run = the
+// length of the first source range, 1 or 2; the calls are counted over all
+// the threads that record
+static bool multi_copy;
+static UINT multi_copy_run = 1;
+static std::atomic<UINT> multi_copy_calls;
 static bool root_signature_11;
 static bool root_signature_12;
 static bool root_signature_gap;
@@ -554,6 +704,18 @@ static bool game_shader_uav_space1;
 static bool game_converted_ps;
 static const char *converted_ps_file;
 static const char *convert_dxbc_path;
+static const char *compile_ps_path;	// local change 2026-12-09 (h2): compile-ps=FILE.hlsl
+// local change 2026-12-09 (h2): game-vs=FILE game-ps=FILE, see the options above
+static const char *game_vs_path, *game_ps_path;
+static const uint32_t GAME_IB_HASH = 0x5ca1ab1e;
+static ID3D12RootSignature *game_root;
+static ID3D12PipelineState *game_pipeline;
+static ID3D12DescriptorHeap *game_srvs, *game_rtvs;
+static ID3D12Resource *game_cb, *game_vb, *game_ib, *game_t7, *game_t8;
+static ID3D12Resource *game_targets[8];
+static UINT game_cbvs, game_vs_srvs, game_ps_srvs, game_target_count;
+static D3D12_VERTEX_BUFFER_VIEW game_vb_view;
+static D3D12_INDEX_BUFFER_VIEW game_ib_view;
 static const char *probe_shader;
 static ID3D12RootSignature *probe_root;
 static ID3D12PipelineState *probe_pipeline;
@@ -582,7 +744,7 @@ static ID3DBlob* compile_dxil(const char *source, const char *entry, const char 
 	swprintf_s(wentry, L"%S", entry);
 	swprintf_s(wtarget, L"%.3S6_0", target);
 	swprintf_s(define, L"VARIANT=%u", variant);
-	const wchar_t *args[] = { L"-E", wentry, L"-T", wtarget, L"-D", define, L"-D", root_constants ? L"ROOTCONST=1" : L"ROOTCONST=0", L"-D", no_srv ? L"NOSRV=1" : L"NOSRV=0", L"-D", early_depth ? L"EARLY_DEPTH=1" : L"EARLY_DEPTH=0", L"-D", game_shader_uav ? L"GAME_UAV=1" : L"GAME_UAV=0", L"-D", game_shader_uav_space1 ? L"GAME_UAV_SPACE1=1" : L"GAME_UAV_SPACE1=0" };
+	const wchar_t *args[] = { L"-E", wentry, L"-T", wtarget, L"-D", define, L"-D", root_constants ? L"ROOTCONST=1" : L"ROOTCONST=0", L"-D", table_cbv ? L"TABLECBV=1" : L"TABLECBV=0", L"-D", no_srv ? L"NOSRV=1" : L"NOSRV=0", L"-D", early_depth ? L"EARLY_DEPTH=1" : L"EARLY_DEPTH=0", L"-D", game_shader_uav ? L"GAME_UAV=1" : L"GAME_UAV=0", L"-D", game_shader_uav_space1 ? L"GAME_UAV_SPACE1=1" : L"GAME_UAV_SPACE1=0" };
 	DxcBuffer buffer = { source, strlen(source), DXC_CP_UTF8 };
 	CHECK(compiler->Compile(&buffer, args, ARRAYSIZE(args), NULL, IID_PPV_ARGS(&result)));
 	result->GetStatus(&status);
@@ -605,7 +767,7 @@ static ID3DBlob* compile(const char *source, const char *entry, const char *targ
 	if (use_dxil)
 		return compile_dxil(source, entry, target, variant);
 	char value[16];
-	D3D_SHADER_MACRO macros[5] = { { "VARIANT", value }, { "ROOTCONST", root_constants ? "1" : "0" }, { "NOSRV", no_srv ? "1" : "0" }, { "EARLY_DEPTH", early_depth ? "1" : "0" }, { NULL, NULL } };
+	D3D_SHADER_MACRO macros[6] = { { "VARIANT", value }, { "ROOTCONST", root_constants ? "1" : "0" }, { "TABLECBV", table_cbv ? "1" : "0" }, { "NOSRV", no_srv ? "1" : "0" }, { "EARLY_DEPTH", early_depth ? "1" : "0" }, { NULL, NULL } };
 	ID3DBlob *code = NULL, *errors = NULL;
 
 	sprintf_s(value, "%u", variant);
@@ -658,6 +820,12 @@ static const char shader_source[] =
 	"#else\n"
 	"static const float4 scale = 1;\n"
 	"#endif\n"
+	"#if TABLECBV\n"
+	"cbuffer Table : register(b2) { float4 table_placement; float4 table_white; float4 table_tint; };\n"
+	"#define TABLE_TINT * table_tint\n"
+	"#else\n"
+	"#define TABLE_TINT\n"
+	"#endif\n"
 	"#if EARLY_DEPTH\n"
 	"[earlydepthstencil]\n"
 	"#endif\n"
@@ -666,9 +834,9 @@ static const char shader_source[] =
 	"    if (game_values[0] == 0) discard;\n"
 	"#endif\n"
 	"#if NOSRV\n"
-	"	return i.color * tint * scale * (1 + VARIANT * 0.01);\n"
+	"	return i.color * tint * scale * (1 + VARIANT * 0.01) TABLE_TINT;\n"
 	"#else\n"
-	"	return (tex0.Sample(smp, i.uv) * 0.5 + tex1.Sample(smp, i.uv) * 0.5) * i.color * tint * scale * (1 + VARIANT * 0.01);\n"
+	"	return (tex0.Sample(smp, i.uv) * 0.5 + tex1.Sample(smp, i.uv) * 0.5) * i.color * tint * scale * (1 + VARIANT * 0.01) TABLE_TINT;\n"
 	"#endif\n"
 	"}\n";
 
@@ -749,6 +917,69 @@ static void convert_dxbc_file_to_dxil(const char *path)
 	printf("converted %s to converted.dxil (%Iu bytes)\n", path, dxil->GetBufferSize());
 	dxil->Release();
 	dxbc->Release();
+}
+
+// local change 2026-12-09 (h2): compile-ps=FILE.hlsl, see the options above
+static void write_compiled_ps(const std::string &path, const void *data, size_t size)
+{
+	FILE *output = fopen(path.c_str(), "wb");
+	if (!output || fwrite(data, 1, size, output) != size) { printf("could not write %s\n", path.c_str()); ExitProcess(1); }
+	fclose(output);
+}
+
+static void compile_ps_file(const char *path)
+{
+	FILE *input = fopen(path, "rb");
+	if (!input) { printf("could not open %s\n", path); ExitProcess(1); }
+	std::string source;
+	char chunk[4096];
+	size_t got;
+	while ((got = fread(chunk, 1, sizeof(chunk), input)) > 0)
+		source.append(chunk, got);
+	fclose(input);
+
+	// DXIL: dxil.dll loaded first, so that dxcompiler.dll finds it and signs the output (as in compile_dxil).
+	// The arguments dx12/Dxc.cpp compile_hlsl gives a ps with the default flags (but the file name), and
+	// -Qstrip_reflect: no STAT part, as in the game's shaders.
+	LoadLibraryA("dxil.dll");
+	DxcCreateInstanceProc create = (DxcCreateInstanceProc)GetProcAddress(LoadLibraryA("dxcompiler.dll"), "DxcCreateInstance");
+	IDxcCompiler3 *compiler = NULL;
+	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) { printf("dxcompiler.dll missing\n"); ExitProcess(1); }
+	const wchar_t *args[] = { L"-E", L"main", L"-T", L"ps_6_0", L"-HV", L"2016", L"-O3", L"-D", L"PIXEL_SHADER=", L"-Qstrip_reflect" };
+	DxcBuffer buffer = { source.data(), source.size(), DXC_CP_UTF8 };
+	IDxcResult *result = NULL;
+	IDxcBlob *dxil = NULL;
+	HRESULT status;
+	CHECK(compiler->Compile(&buffer, args, ARRAYSIZE(args), NULL, IID_PPV_ARGS(&result)));
+	result->GetStatus(&status);
+	if (FAILED(status)) {
+		IDxcBlobUtf8 *errors = NULL;
+		result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), NULL);
+		printf("compile-ps %s (ps_6_0): %s\n", path, errors ? errors->GetStringPointer() : "?");
+		ExitProcess(1);
+	}
+	CHECK(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&dxil), NULL));
+
+	// DXBC: ps_5_0 with D3DCompile, the macro and the optimization level the loader compiles a ps with
+	const D3D_SHADER_MACRO macros[] = { { "PIXEL_SHADER", "" }, { NULL, NULL } };
+	ID3DBlob *dxbc = NULL, *errors = NULL;
+	if (FAILED(D3DCompile(source.data(), source.size(), path, macros, NULL, "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &dxbc, &errors))) {
+		printf("compile-ps %s (ps_5_0): %s\n", path, errors ? (const char*)errors->GetBufferPointer() : "?");
+		ExitProcess(1);
+	}
+
+	// FILE without its extension
+	std::string base = path;
+	size_t dot = base.find_last_of('.'), slash = base.find_last_of("/\\");
+	if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+		base.resize(dot);
+	write_compiled_ps(base + ".dxil", dxil->GetBufferPointer(), dxil->GetBufferSize());
+	write_compiled_ps(base + ".dxbc", dxbc->GetBufferPointer(), dxbc->GetBufferSize());
+	printf("compile-ps: %s.dxil %Iu bytes, %s.dxbc %Iu bytes\n", base.c_str(), dxil->GetBufferSize(), base.c_str(), dxbc->GetBufferSize());
+	dxbc->Release();
+	dxil->Release();
+	result->Release();
+	compiler->Release();
 }
 
 // Register a captured pixel shader with a compatible test pipeline. It is
@@ -893,6 +1124,400 @@ static void draw_probe_shader(ID3D12GraphicsCommandList *list)
 	list->DrawInstanced(3, 1, 0, 0);
 }
 
+// local change 2026-12-09 (h2): game-vs=FILE game-ps=FILE, see the options above. The
+// bytes of a file, or exit 1.
+static std::vector<char> read_game_shader(const char *path)
+{
+	FILE *input = path ? fopen(path, "rb") : NULL;
+	if (!input) { printf("game-vs= and game-ps= need two files that can be read\n"); fflush(stdout); ExitProcess(1); }
+	fseek(input, 0, SEEK_END);
+	long size = ftell(input);
+	rewind(input);
+	std::vector<char> bytes(size > 0 ? size : 0);
+	if (size <= 0 || fread(bytes.data(), 1, bytes.size(), input) != bytes.size()) {
+		printf("could not read game shader %s\n", path);
+		fflush(stdout); ExitProcess(1);
+	}
+	fclose(input);
+	return bytes;
+}
+
+// local change 2026-12-09 (h2): whether a "DXBC" container has a part of that name
+static bool container_has_part(const std::vector<char> &bytes, const char *name)
+{
+	UINT count, offset, i;
+
+	if (bytes.size() < 32 || memcmp(bytes.data(), "DXBC", 4))
+		return false;
+	memcpy(&count, bytes.data() + 28, 4);
+	for (i = 0; i < count && 32 + (size_t)i * 4 + 4 <= bytes.size(); i++) {
+		memcpy(&offset, bytes.data() + 32 + (size_t)i * 4, 4);
+		if ((size_t)offset + 8 <= bytes.size() && !memcmp(bytes.data() + offset, name, 4))
+			return true;
+	}
+	return false;
+}
+
+// local change 2026-12-09 (h2): the reflection of a compiled shader file through the
+// dxcompiler.dll next to the harness, or exit 1
+static ID3D12ShaderReflection* reflect_game_shader(const std::vector<char> &bytes, const char *path)
+{
+	static IDxcUtils *utils;
+	ID3D12ShaderReflection *reflection = NULL;
+
+	if (!utils) {
+		DxcCreateInstanceProc create = (DxcCreateInstanceProc)GetProcAddress(LoadLibraryA("dxcompiler.dll"), "DxcCreateInstance");
+		if (!create || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
+			printf("dxcompiler.dll missing\n");
+			fflush(stdout); ExitProcess(1);
+		}
+	}
+	DxcBuffer buffer = { bytes.data(), bytes.size(), 0 };
+	if (FAILED(utils->CreateReflection(&buffer, IID_PPV_ARGS(&reflection)))) {
+		printf("game shader %s: no reflection\n", path);
+		fflush(stdout); ExitProcess(1);
+	}
+	return reflection;
+}
+
+// local change 2026-12-09 (h2): FNV-1 64 from 0 over the bytes, as 3DMigoto's
+// fnv_64_buf hashes a shader (and names its file)
+static UINT64 game_shader_hash(const std::vector<char> &bytes)
+{
+	UINT64 hash = 0;
+
+	for (char c : bytes) {
+		hash *= 0x100000001b3ull;
+		hash ^= (BYTE)c;
+	}
+	return hash;
+}
+
+// local change 2026-12-09 (h2): a t register of a game shader
+struct GameSrv {
+	bool used;
+	D3D_SHADER_INPUT_TYPE type;
+	D3D_SRV_DIMENSION dimension;
+	UINT stride;
+};
+
+// local change 2026-12-09 (h2): the b, t and s registers of a game shader, all in
+// space 0. game_cbvs grows to the highest b + 1. Exit 1 for anything else (UAVs,
+// other spaces, samplers of the VS).
+static void game_registers(ID3D12ShaderReflection *reflection, const char *path, bool pixel,
+	std::vector<GameSrv> *srvs, std::vector<D3D12_STATIC_SAMPLER_DESC> *samplers)
+{
+	D3D12_SHADER_DESC desc;
+	D3D12_SHADER_INPUT_BIND_DESC bind;
+	UINT i, k;
+
+	CHECK(reflection->GetDesc(&desc));
+	for (i = 0; i < desc.BoundResources; i++) {
+		CHECK(reflection->GetResourceBindingDesc(i, &bind));
+		bool handled = bind.Space == 0 && bind.BindCount && bind.BindCount <= 128;
+		if (handled && bind.Type == D3D_SIT_CBUFFER) {
+			game_cbvs = max(game_cbvs, bind.BindPoint + bind.BindCount);
+		} else if (handled && bind.Type == D3D_SIT_SAMPLER && pixel) {
+			for (k = 0; k < bind.BindCount; k++) {
+				D3D12_STATIC_SAMPLER_DESC sampler = {};
+				bool comparison = (bind.uFlags & D3D_SIF_COMPARISON_SAMPLER) != 0;
+				sampler.Filter = comparison ? D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+				sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+				sampler.ComparisonFunc = comparison ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;
+				sampler.MaxLOD = D3D12_FLOAT32_MAX;
+				sampler.ShaderRegister = bind.BindPoint + k;
+				sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+				samplers->push_back(sampler);
+				if (comparison)
+					printf("game ps s%u: a comparison sampler\n", sampler.ShaderRegister);
+			}
+		} else if (handled && (bind.Type == D3D_SIT_TEXTURE || bind.Type == D3D_SIT_STRUCTURED || bind.Type == D3D_SIT_BYTEADDRESS
+			   || bind.Type == D3D_SIT_TBUFFER)) {
+			if (srvs->size() < bind.BindPoint + bind.BindCount)
+				srvs->resize(bind.BindPoint + bind.BindCount);
+			for (k = 0; k < bind.BindCount; k++)
+				(*srvs)[bind.BindPoint + k] = { true, bind.Type, bind.Dimension, bind.NumSamples };
+		} else {
+			printf("game shader %s: %s (type %d) at register %u space %u not handled\n", path, bind.Name, bind.Type, bind.BindPoint, bind.Space);
+			fflush(stdout); ExitProcess(1);
+		}
+	}
+}
+
+// local change 2026-12-09 (h2): game-vs=FILE game-ps=FILE, see the options above
+static void register_game_shaders()
+{
+	static const DXGI_FORMAT target_formats[8] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+		DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+		DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM };
+	std::vector<char> vs_bytes = read_game_shader(game_vs_path), ps_bytes = read_game_shader(game_ps_path);
+	std::vector<GameSrv> vs_srvs, ps_srvs;
+	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+	std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+	D3D12_SHADER_DESC desc;
+	UINT i, stride = 0;
+	void *mapped = NULL;
+
+	if (container_has_part(vs_bytes, "RTS0") || container_has_part(ps_bytes, "RTS0")) {
+		printf("game shaders with a root signature of their own (RTS0) are not handled\n");
+		fflush(stdout); ExitProcess(1);
+	}
+	ID3D12ShaderReflection *vs = reflect_game_shader(vs_bytes, game_vs_path);
+	ID3D12ShaderReflection *ps = reflect_game_shader(ps_bytes, game_ps_path);
+
+	// The input layout: the VS's inputs, all floats, one after the other in
+	// one vertex buffer. The names stay the reflection's until it is released.
+	CHECK(vs->GetDesc(&desc));
+	for (i = 0; i < desc.InputParameters; i++) {
+		static const DXGI_FORMAT formats[4] = { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+			DXGI_FORMAT_R32G32B32A32_FLOAT };
+		D3D12_SIGNATURE_PARAMETER_DESC input;
+		UINT components;
+
+		CHECK(vs->GetInputParameterDesc(i, &input));
+		if (input.SystemValueType != D3D_NAME_UNDEFINED)
+			continue;
+		if (input.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32 || !(input.Mask & 0xf)) {
+			printf("game vs input %s%u: component type %d not handled\n", input.SemanticName, input.SemanticIndex, input.ComponentType);
+			fflush(stdout); ExitProcess(1);
+		}
+		components = input.Mask & 8 ? 4 : input.Mask & 4 ? 3 : input.Mask & 2 ? 2 : 1;
+		elements.push_back({ input.SemanticName, input.SemanticIndex, formats[components - 1], 0,
+			D3D12_APPEND_ALIGNED_ELEMENT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+		stride += components * 4;
+	}
+
+	// Root CBVs b0..bmax for both, a table of the VS's t registers and one of
+	// the PS's, static samplers for the PS's s registers
+	game_registers(vs, game_vs_path, false, &vs_srvs, &samplers);
+	game_registers(ps, game_ps_path, true, &ps_srvs, &samplers);
+	game_vs_srvs = (UINT)vs_srvs.size();
+	game_ps_srvs = (UINT)ps_srvs.size();
+	std::vector<D3D12_ROOT_PARAMETER> params(game_cbvs);
+	for (i = 0; i < game_cbvs; i++) {
+		params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		params[i].Descriptor.ShaderRegister = i;
+		params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	}
+	D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+	ranges[0].RangeType = ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	ranges[0].NumDescriptors = game_vs_srvs;
+	ranges[1].NumDescriptors = game_ps_srvs;
+	for (i = 0; i < 2; i++) {
+		D3D12_ROOT_PARAMETER table = {};
+
+		if (!ranges[i].NumDescriptors)
+			continue;
+		table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		table.DescriptorTable = { 1, &ranges[i] };
+		table.ShaderVisibility = i ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
+		params.push_back(table);
+	}
+	D3D12_ROOT_SIGNATURE_DESC root = { (UINT)params.size(), params.data(), (UINT)samplers.size(), samplers.data(),
+		D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+	ID3DBlob *serialized = NULL, *errors = NULL;
+	CHECK(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors));
+	CHECK(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&game_root)));
+	serialized->Release();
+
+	// A render target for each SV_Target the PS writes
+	CHECK(ps->GetDesc(&desc));
+	for (i = 0; i < desc.OutputParameters; i++) {
+		D3D12_SIGNATURE_PARAMETER_DESC output;
+
+		CHECK(ps->GetOutputParameterDesc(i, &output));
+		if (output.SystemValueType == D3D_NAME_TARGET && output.SemanticIndex < 8)
+			game_target_count = max(game_target_count, output.SemanticIndex + 1);
+	}
+
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline = {};
+	pipeline.pRootSignature = game_root;
+	pipeline.VS = { vs_bytes.data(), vs_bytes.size() };
+	pipeline.PS = { ps_bytes.data(), ps_bytes.size() };
+	for (auto &target : pipeline.BlendState.RenderTarget) target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	pipeline.SampleMask = ~0u;
+	pipeline.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	pipeline.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	pipeline.RasterizerState.DepthClipEnable = TRUE;
+	pipeline.InputLayout = { elements.data(), (UINT)elements.size() };
+	pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pipeline.NumRenderTargets = game_target_count;
+	for (i = 0; i < game_target_count; i++)
+		pipeline.RTVFormats[i] = target_formats[i];
+	pipeline.SampleDesc.Count = 1;
+	CHECK(device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&game_pipeline)));
+
+	D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	heap_desc.NumDescriptors = max(game_vs_srvs + game_ps_srvs, 1u);
+	heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+	CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&game_srvs)));
+	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	heap_desc.NumDescriptors = max(game_target_count, 1u);
+	heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+	CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&game_rtvs)));
+	D3D12_HEAP_PROPERTIES heap = {};
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC resource = {};
+	resource.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	resource.Width = resource.Height = 32;
+	resource.DepthOrArraySize = resource.MipLevels = 1;
+	resource.SampleDesc.Count = 1;
+	resource.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv = game_rtvs->GetCPUDescriptorHandleForHeapStart();
+	UINT rtv_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	for (i = 0; i < game_target_count; i++) {
+		resource.Format = target_formats[i];
+		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, IID_PPV_ARGS(&game_targets[i])));
+		device->CreateRenderTargetView(game_targets[i], NULL, rtv);
+		rtv.ptr += rtv_stride;
+	}
+
+	// The PS's t7 and t8 as the clothes draw has them: a Texture2DArray and a
+	// texture of a depth format viewed as R32_FLOAT. Never written.
+	resource.Flags = D3D12_RESOURCE_FLAG_NONE;
+	resource.Width = resource.Height = 8;
+	resource.DepthOrArraySize = 2;
+	resource.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	if (ps_srvs.size() > 7 && ps_srvs[7].used && ps_srvs[7].dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY)
+		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL, IID_PPV_ARGS(&game_t7)));
+	resource.Width = resource.Height = 24;
+	resource.DepthOrArraySize = 1;
+	resource.Format = DXGI_FORMAT_R32_TYPELESS;
+	if (ps_srvs.size() > 8 && ps_srvs[8].used && ps_srvs[8].dimension == D3D_SRV_DIMENSION_TEXTURE2D)
+		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &resource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL, IID_PPV_ARGS(&game_t8)));
+
+	// The VS's t registers, then the PS's: a null view of the kind each is
+	// read as (a null Texture2D where none is read), but for t7 and t8 above
+	D3D12_CPU_DESCRIPTOR_HANDLE srv = game_srvs->GetCPUDescriptorHandleForHeapStart();
+	UINT srv_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	for (i = 0; i < game_vs_srvs + game_ps_srvs; i++) {
+		bool pixel = i >= game_vs_srvs;
+		UINT reg = pixel ? i - game_vs_srvs : i;
+		const GameSrv &slot = pixel ? ps_srvs[reg] : vs_srvs[reg];
+		D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
+		ID3D12Resource *real = NULL;
+
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		if (slot.used && slot.type == D3D_SIT_STRUCTURED) {
+			view.Format = DXGI_FORMAT_UNKNOWN;
+			view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+			view.Buffer.NumElements = 1;
+			view.Buffer.StructureByteStride = slot.stride && slot.stride != ~0u ? slot.stride : 4;
+		} else if (slot.used && slot.type == D3D_SIT_BYTEADDRESS) {
+			view.Format = DXGI_FORMAT_R32_TYPELESS;
+			view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+			view.Buffer.NumElements = 1;
+			view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+		} else if (slot.used && slot.dimension == D3D_SRV_DIMENSION_BUFFER) {
+			view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+			view.Buffer.NumElements = 1;
+		} else if (slot.used && slot.dimension == D3D_SRV_DIMENSION_TEXTURE2DARRAY) {
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+			view.Texture2DArray.MipLevels = 1;
+			view.Texture2DArray.ArraySize = 1;
+			if (pixel && reg == 7 && game_t7) {
+				real = game_t7;
+				view.Texture2DArray.ArraySize = 2;
+			}
+		} else if (slot.used && slot.dimension == D3D_SRV_DIMENSION_TEXTURECUBE) {
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+			view.TextureCube.MipLevels = 1;
+		} else if (slot.used && slot.dimension == D3D_SRV_DIMENSION_TEXTURE3D) {
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+			view.Texture3D.MipLevels = 1;
+		} else if (!slot.used || slot.dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			view.Texture2D.MipLevels = 1;
+			if (slot.used && pixel && reg == 8 && game_t8) {
+				real = game_t8;
+				view.Format = DXGI_FORMAT_R32_FLOAT;
+			}
+		} else {
+			printf("game %s t%u: dimension %d not handled\n", pixel ? "ps" : "vs", reg, slot.dimension);
+			fflush(stdout); ExitProcess(1);
+		}
+		device->CreateShaderResourceView(real, &view, srv);
+		srv.ptr += srv_stride;
+	}
+
+	// Zeros for every b register
+	game_cb = create_buffer(max(game_cbvs, 1u) * 4096, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+	CHECK(game_cb->Map(0, NULL, &mapped));
+	memset(mapped, 0, max(game_cbvs, 1u) * 4096);
+	game_cb->Unmap(0, NULL);
+
+	// Three vertices of zeros, and an index buffer of 0, 1, 2 and two more
+	// indices whose bytes are solved for GAME_IB_HASH, with a D3D11_BUFFER_DESC
+	// of ByteWidth, D3D11_USAGE_DEFAULT and D3D11_BIND_INDEX_BUFFER, as
+	// create_scene does for its parts. Uploaded as those are: one copy from an
+	// upload buffer to a buffer of the default heap.
+	UINT16 indices[5] = { 0, 1, 2, 0, 0 };
+	UINT ib_desc[6] = { sizeof(indices), 0, 2 };
+	UINT vertex_stride = max(stride, 4u), vb_bytes = vertex_stride * 3;
+	crc_init();	// the tables, which only scene= fills otherwise
+	crc_forge((uint8_t*)indices, sizeof(indices), ib_desc, sizeof(ib_desc), GAME_IB_HASH);
+	if (crc32c(crc32c(0, indices, sizeof(indices)), ib_desc, sizeof(ib_desc)) != GAME_IB_HASH) {
+		printf("game index buffer: the hash could not be made\n");
+		fflush(stdout); ExitProcess(1);
+	}
+	ID3D12Resource *staging = create_buffer(sizeof(indices) + vb_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+	CHECK(staging->Map(0, NULL, &mapped));
+	memcpy(mapped, indices, sizeof(indices));
+	memset((BYTE*)mapped + sizeof(indices), 0, vb_bytes);
+	game_ib = create_buffer(sizeof(indices), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+	game_vb = create_buffer(vb_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+	ID3D12CommandAllocator *allocator = NULL;
+	ID3D12GraphicsCommandList *list = NULL;
+	CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+	CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL, IID_PPV_ARGS(&list)));
+	list->CopyBufferRegion(game_ib, 0, staging, 0, sizeof(indices));
+	list->CopyBufferRegion(game_vb, 0, staging, sizeof(indices), vb_bytes);
+	transition(list, game_ib, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	transition(list, game_vb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+	CHECK(list->Close());
+	queue->ExecuteCommandLists(1, (ID3D12CommandList**)&list);
+	wait_for(signal());
+	game_ib_view = { game_ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT };
+	game_vb_view = { game_vb->GetGPUVirtualAddress(), vb_bytes, vertex_stride };
+
+	printf("game pipeline made: vs %016llx ps %016llx (FNV-1 64 of the files), %u inputs of %u bytes, b0-b%d, "
+		"vs t0-t%d, ps t0-t%d, %u samplers, %u targets, index buffer %08x\n",
+		game_shader_hash(vs_bytes), game_shader_hash(ps_bytes), (UINT)elements.size(), stride, (int)game_cbvs - 1,
+		(int)game_vs_srvs - 1, (int)game_ps_srvs - 1, (UINT)samplers.size(), game_target_count, GAME_IB_HASH);
+	vs->Release();
+	ps->Release();
+}
+
+// local change 2026-12-09 (h2): the pipeline of game-vs/game-ps, drawn once a frame
+static void draw_game_shaders(ID3D12GraphicsCommandList *list)
+{
+	D3D12_VIEWPORT viewport = { 0, 0, 32, 32, 0, 1 };
+	D3D12_RECT scissor = { 0, 0, 32, 32 };
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv = game_rtvs->GetCPUDescriptorHandleForHeapStart();
+	D3D12_GPU_DESCRIPTOR_HANDLE table = game_srvs->GetGPUDescriptorHandleForHeapStart();
+	UINT i, parameter = game_cbvs;
+
+	list->SetDescriptorHeaps(1, &game_srvs);
+	list->SetGraphicsRootSignature(game_root);
+	list->SetPipelineState(game_pipeline);
+	for (i = 0; i < game_cbvs; i++)
+		list->SetGraphicsRootConstantBufferView(i, game_cb->GetGPUVirtualAddress() + i * 4096);
+	if (game_vs_srvs)
+		list->SetGraphicsRootDescriptorTable(parameter++, table);
+	table.ptr += (UINT64)game_vs_srvs * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	if (game_ps_srvs)
+		list->SetGraphicsRootDescriptorTable(parameter++, table);
+	list->OMSetRenderTargets(game_target_count, game_target_count ? &rtv : NULL, TRUE, NULL);
+	list->RSSetViewports(1, &viewport);
+	list->RSSetScissorRects(1, &scissor);
+	list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	list->IASetVertexBuffers(0, 1, &game_vb_view);
+	list->IASetIndexBuffer(&game_ib_view);
+	list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+}
+
 // stream: the game's pipelines are made from a pipeline state stream laid out
 // the way Unreal Engine 4 lays out its own, with subobjects whose values are
 // not pointer aligned (blend, depth/stencil, sample mask) followed by others
@@ -947,22 +1572,125 @@ static void create_game_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 	device2->Release();
 }
 
+static const D3D12_INPUT_ELEMENT_DESC input_layout[] = {
+	{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+	{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+	{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+};
+
+// Pipeline i of the passes. late (late=N, 2 and up) has its pixel shader
+// multiply by 1 worked out in a way that cannot be folded (precise), so that
+// its bytecode, and with it its hash, is new for each late, with the same
+// picture.
+// v14.0 (2026-11-25): made through upstream's create_game_pipeline, so that
+// stream (pipeline state streams, check.sh blend-stream) and late=N work alone
+// and together.
+static void create_pipeline(UINT i, UINT late)
+{
+	std::string late_source;
+
+	if (late) {
+		char lines[96];
+		size_t at;
+
+		const char *head = "float4 ps(VSOut i) : SV_Target0 {\n";
+		late_source = shader_source;
+		at = late_source.find(head);
+		if (at == std::string::npos) {
+			printf("late: FAILED, no place for it in the pixel shader\n");
+			ExitProcess(1);
+		}
+		sprintf_s(lines, "\tprecise float late_one = i.pos.z * 0 * %u + 1;\n", late);
+		late_source.insert(at + strlen(head), lines);
+		// Both returns of ps, one for each NOSRV
+		for (at = late_source.find("\treturn ", at); at != std::string::npos; at = late_source.find("\treturn ", at + 1))
+			late_source.insert(at + 8, "late_one * ");
+	}
+
+	const char *ps_source = late ? late_source.c_str() : shader_source;
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+	ID3DBlob *vs = compile(shader_source, "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
+	ID3DBlob *ps;
+	if (game_converted_ps) {
+		ID3DBlob *dxbc = NULL;
+		if (converted_ps_file) {
+			FILE *file = fopen(converted_ps_file, "rb");
+			if (!file) { printf("could not open %s\n", converted_ps_file); ExitProcess(1); }
+			fseek(file, 0, SEEK_END);
+			long size = ftell(file);
+			rewind(file);
+			if (size <= 0) ExitProcess(1);
+			CHECK(D3DCreateBlob(size, &dxbc));
+			if (fread(dxbc->GetBufferPointer(), 1, size, file) != (size_t)size) ExitProcess(1);
+			fclose(file);
+		} else {
+			use_dxil = false;
+			dxbc = compile(ps_source, "ps", "ps_5_0", i);
+			use_dxil = true;
+		}
+		ps = convert_dxbc(dxbc);
+		dxbc->Release();
+	} else {
+		ps = compile(ps_source, "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
+		if (strip_dxbc_reflection) {
+			ID3DBlob *stripped = NULL;
+			CHECK(D3DStripShader(ps->GetBufferPointer(), ps->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped));
+			ps->Release();
+			ps = stripped;
+		}
+	}
+
+	desc.pRootSignature = root_signature;
+	desc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+	desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+	desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+	desc.SampleMask = ~0u;
+	desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	desc.RasterizerState.DepthClipEnable = TRUE;
+	desc.InputLayout = { input_layout, ARRAYSIZE(input_layout) };
+	desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	desc.NumRenderTargets = 1;
+	desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	create_game_pipeline(desc, &pipelines[i]);
+	vs->Release();
+	ps->Release();
+
+	if (late == 2) {
+		// The first time: the shader has to come out other than before
+		ID3DBlob *before = compile(shader_source, "ps", "ps_5_0", i), *now = compile(ps_source, "ps", "ps_5_0", i);
+		bool same = before->GetBufferSize() == now->GetBufferSize()
+		    && !memcmp(before->GetBufferPointer(), now->GetBufferPointer(), before->GetBufferSize());
+		before->Release();
+		now->Release();
+		if (same) {
+			printf("late: FAILED, the pixel shader came out the same\n");
+			ExitProcess(1);
+		}
+		printf("late: a pipeline made again every %u frames, each with a pixel shader of a new hash\n", late_every);
+	}
+}
+
 static void create_pipelines()
 {
-	D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+	D3D12_DESCRIPTOR_RANGE ranges[3] = {};
 	D3D12_DESCRIPTOR_RANGE &range = ranges[0];
 	D3D12_ROOT_PARAMETER parameters[3] = {};
 	D3D12_STATIC_SAMPLER_DESC sampler = {};
 	D3D12_ROOT_SIGNATURE_DESC signature = {};
 	ID3DBlob *blob = NULL, *errors = NULL;
-	UINT i;
+	UINT i, range_count = 1;
 
+	if (table_cbv && root_signature_11) {
+		printf("tablecbv: only with root signature 1.0\n");
+		ExitProcess(1);
+	}
 	parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 	parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 	range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 	range.NumDescriptors = TABLE;
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	parameters[1].DescriptorTable.NumDescriptorRanges = root_uav ? 2 : 1;
 	parameters[1].DescriptorTable.pDescriptorRanges = ranges;
 	parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	if (root_uav) {
@@ -971,7 +1699,17 @@ static void create_pipelines()
 		ranges[1].BaseShaderRegister = 4;
 		ranges[1].RegisterSpace = game_shader_uav_space1 ? 1 : 0;
 		ranges[1].OffsetInDescriptorsFromTableStart = TABLE;
+		range_count = 2;
 	}
+	// After the SRVs (and the UAV), see table_cbv
+	if (table_cbv) {
+		ranges[range_count].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+		ranges[range_count].NumDescriptors = 1;
+		ranges[range_count].BaseShaderRegister = 2;
+		ranges[range_count].OffsetInDescriptorsFromTableStart = TABLE + (root_uav ? 1 : 0);
+		range_count++;
+	}
+	parameters[1].DescriptorTable.NumDescriptorRanges = range_count;
 	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
 	sampler.MaxLOD = D3D12_FLOAT32_MAX;
@@ -1042,63 +1780,19 @@ static void create_pipelines()
 		CHECK(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors));
 	}
 	CHECK(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root_signature)));
-
-	static const D3D12_INPUT_ELEMENT_DESC layout[] = {
-		{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-		{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-	};
-
-	for (i = 0; i < PIPELINES; i++) {
-		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		ID3DBlob *vs = compile(shader_source, "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
-		ID3DBlob *ps;
-		if (game_converted_ps) {
-			ID3DBlob *dxbc = NULL;
-			if (converted_ps_file) {
-				FILE *file = fopen(converted_ps_file, "rb");
-				if (!file) { printf("could not open %s\n", converted_ps_file); ExitProcess(1); }
-				fseek(file, 0, SEEK_END);
-				long size = ftell(file);
-				rewind(file);
-				if (size <= 0) ExitProcess(1);
-				CHECK(D3DCreateBlob(size, &dxbc));
-				if (fread(dxbc->GetBufferPointer(), 1, size, file) != (size_t)size) ExitProcess(1);
-				fclose(file);
-			} else {
-				use_dxil = false;
-				dxbc = compile(shader_source, "ps", "ps_5_0", i);
-				use_dxil = true;
-			}
-			ps = convert_dxbc(dxbc);
-			dxbc->Release();
-		} else {
-			ps = compile(shader_source, "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
-			if (strip_dxbc_reflection) {
-				ID3DBlob *stripped = NULL;
-				CHECK(D3DStripShader(ps->GetBufferPointer(), ps->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped));
-				ps->Release();
-				ps = stripped;
-			}
+	// local change 2026-12-08 (h1): with fake-key, what the root signature was created from, for check.sh
+	// framedump-shaders: FrameDump.cpp's "root signature" lines in log.txt have its FNV-1a 64
+	if (fake_key) {
+		FILE *file = fopen("rootsig.bin", "wb");
+		if (!file || fwrite(blob->GetBufferPointer(), blob->GetBufferSize(), 1, file) != 1) {
+			printf("could not write rootsig.bin\n");
+			ExitProcess(1);
 		}
-
-		desc.pRootSignature = root_signature;
-		desc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-		desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
-		desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-		desc.SampleMask = ~0u;
-		desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-		desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-		desc.RasterizerState.DepthClipEnable = TRUE;
-		desc.InputLayout = { layout, ARRAYSIZE(layout) };
-		desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-		desc.NumRenderTargets = 1;
-		desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-		desc.SampleDesc.Count = 1;
-		create_game_pipeline(desc, &pipelines[i]);
-		vs->Release();
-		ps->Release();
+		fclose(file);
 	}
+
+	for (i = 0; i < PIPELINES; i++)
+		create_pipeline(i, 0);
 }
 
 static UINT rng_state = 12345;
@@ -1156,6 +1850,47 @@ static void create_lowmip_texture(ID3D12GraphicsCommandList *list, ID3D12Resourc
 	transition(list, textures[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 }
 
+// secondmip: the contents of a mip level of TEST_SECONDMIP, size texels a side
+static void secondmip_texels(UINT *texels, UINT size, UINT level)
+{
+	for (UINT v = 0; v < size * size; v++)
+		texels[v] = 0xff000000 | ((v * 2246822519u) >> 8 & 0xffffff) ^ (level * 0x3c3c3c);
+}
+
+// secondmip: TEST_SECONDMIP with its second mip only
+static void create_secondmip_texture(ID3D12GraphicsCommandList *list, ID3D12Resource *upload, BYTE *data, UINT64 *at)
+{
+	D3D12_HEAP_PROPERTIES heap = {};
+	D3D12_RESOURCE_DESC desc = {};
+	D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+	UINT size = SECONDMIP_SIZE / 2;
+
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = SECONDMIP_SIZE;
+	desc.Height = SECONDMIP_SIZE;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 2;
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleDesc.Count = 1;
+	CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+		IID_PPV_ARGS(&textures[TEST_SECONDMIP])));
+
+	// Texture data has to start at a multiple of 512 bytes
+	*at = (*at + 511) & ~511ull;
+	secondmip_texels((UINT*)(data + *at), size, 1);
+	dst.pResource = textures[TEST_SECONDMIP];
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	dst.SubresourceIndex = 1;
+	src.pResource = upload;
+	src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	src.PlacedFootprint.Offset = *at;
+	src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, size, size, 1, size * 4 };
+	list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
+	*at += size * size * 4;
+	transition(list, textures[TEST_SECONDMIP], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
+
 // Everything the scene is made of, uploaded the way an engine does: written
 // to an upload buffer and copied from there
 static void create_scene(UINT mesh_count)
@@ -1165,7 +1900,8 @@ static void create_scene(UINT mesh_count)
 	const UINT64 ib_bytes = INDICES * 2;
 	const UINT64 per_mesh = 1024;
 	// lowmip: TEST_LOWMIP_FULL is the size of five of the others
-	UINT64 upload_bytes = mesh_count * per_mesh + (UINT64)(TEXTURES + 4) * TEXTURE_SIZE * TEXTURE_SIZE * 4 + 65536 + (root_uav ? WIDTH * HEIGHT * 4 : 0);
+	UINT64 upload_bytes = mesh_count * per_mesh + (UINT64)(TEXTURES + 4) * TEXTURE_SIZE * TEXTURE_SIZE * 4 + 65536 + (root_uav ? WIDTH * HEIGHT * 4 : 0)
+		+ (secondmip_test ? (UINT64)SECONDMIP_SIZE * SECONDMIP_SIZE + 512 : 0);
 	ID3D12Resource *copy_source = nullptr;
 	ID3D12Resource *upload = create_buffer(upload_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 	ID3D12CommandAllocator *allocator = frames[0].allocators[0];
@@ -1351,6 +2087,12 @@ static void create_scene(UINT mesh_count)
 			cpu.ptr += view_size;
 			continue;
 		}
+		if (secondmip_test && i == TEST_SECONDMIP) {
+			create_secondmip_texture(list, upload, data, &at);
+			device->CreateShaderResourceView(textures[i], NULL, cpu);
+			cpu.ptr += view_size;
+			continue;
+		}
 
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1516,6 +2258,15 @@ static void dump_back_buffer(const char *path, ID3D12Resource *back_buffer)
 
 			printf("  mesh %3u %-28s %s\n", w, w == TEST_LOWMIP_FULL ? "lowmip full" : "lowmip copy", hidden ? "hidden" : "drawn");
 		}
+		if (secondmip_test) {
+			UINT w = TEST_SECONDMIP;
+			float ndc_x = -0.95f + (w % 25) * 0.078f, ndc_y = -0.9f + (w / 25) * 0.12f;
+			UINT px = (UINT)((ndc_x * 0.5f + 0.5f) * WIDTH), py = (UINT)((1.0f - (ndc_y * 0.5f + 0.5f)) * HEIGHT);
+			const BYTE *p = data + (UINT64)py * footprint.Footprint.RowPitch + px * 4;
+			bool hidden = abs(p[0] - 26) <= 1 && abs(p[1] - 26) <= 1 && abs(p[2] - 38) <= 1;
+
+			printf("  mesh %3u %-28s %s\n", w, "second mip", hidden ? "hidden" : "drawn");
+		}
 	}
 	if (path)
 		save_bmp(path, data, footprint.Footprint.RowPitch);
@@ -1568,11 +2319,27 @@ static void report_appearances()
 	printf("APPEAR total %.1f ms over %zu mods (first three frames over steady)\n", sum[0] + sum[1] + sum[2], appearances.size());
 }
 
+// v17.1, pause-spin: a busy loop of *(UINT*)ms milliseconds on a thread of its own
+static DWORD WINAPI spin_for(void *ms)
+{
+	LARGE_INTEGER rate, start, now;
+
+	QueryPerformanceFrequency(&rate);
+	QueryPerformanceCounter(&start);
+	do {
+		QueryPerformanceCounter(&now);
+	} while ((now.QuadPart - start.QuadPart) * 1000 < (LONGLONG)*(UINT*)ms * rate.QuadPart);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	UINT sync_frame = UINT_MAX;
+	UINT present_interval = 0;	// local change 2026-12-14 (v23.1), see "present-interval="
+	UINT burn_frame = 0, burn_ms = 0;
+	bool pause_spin = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1621,10 +2388,21 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
 		else if (!strncmp(argv[a], "sync=", 5)) sync_frame = atoi(argv[a] + 5);
+		// local change 2026-12-14 (v23.1): present-interval=N (1-4) = the frame's Present waits N
+		// vertical blanks inside the call, as a frame limiter makes it wait (check.sh ahead, key 1)
+		else if (!strncmp(argv[a], "present-interval=", 17)) present_interval = min(4, max(0, atoi(argv[a] + 17)));
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
 			if (sscanf(argv[a] + 6, "%u,%u%c", &pause_frame, &pause_ms, &extra) != 2 || !pause_ms) {
 				printf("invalid pause: %s\n", argv[a] + 6);
+				return 1;
+			}
+		}
+		else if (!strcmp(argv[a], "pause-spin")) pause_spin = true;
+		else if (!strncmp(argv[a], "burn=", 5)) {
+			char extra;
+			if (sscanf(argv[a] + 5, "%u,%u%c", &burn_frame, &burn_ms, &extra) != 2 || !burn_ms) {
+				printf("invalid burn: %s\n", argv[a] + 5);
 				return 1;
 			}
 		}
@@ -1645,8 +2423,16 @@ int main(int argc, char **argv)
 		}
 		else if (!strncmp(argv[a], "key=", 4)) key = strtoul(argv[a] + 4, NULL, 0);
 		else if (!strncmp(argv[a], "keyframe=", 9)) key_frame = atoi(argv[a] + 9);
+		else if (!strncmp(argv[a], "fake-key=", 9)) fake_key = strtoul(argv[a] + 9, NULL, 0);	// local change 2026-12-08 (h1)
 		else if (!strncmp(argv[a], "uploads=", 8)) DYNAMIC_UPLOADS = min(MAX_DYNAMIC_UPLOADS, (UINT)atoi(argv[a] + 8));
 		else if (!strncmp(argv[a], "churn=", 6)) churn = atoi(argv[a] + 6);
+		else if (!strncmp(argv[a], "heaps=", 6)) heap_churn = atoi(argv[a] + 6);
+		else if (!strncmp(argv[a], "pages=", 6)) page_churn = atoi(argv[a] + 6);
+		else if (!strcmp(argv[a], "pages-early")) page_early = true;
+		else if (!strcmp(argv[a], "pages-late")) page_late = true;
+		else if (!strncmp(argv[a], "pages-gap=", 10)) page_gap = atoi(argv[a] + 10);
+		else if (!strcmp(argv[a], "pages-zeroed")) page_zeroed = true;	// v16.1
+		else if (!strncmp(argv[a], "pages-mb=", 9)) page_mb = max(1, atoi(argv[a] + 9));	// v16.1
 		else if (!strcmp(argv[a], "nodll")) load_dll = false;
 		else if (!strcmp(argv[a], "video")) video = true;
 		else if (!strncmp(argv[a], "planes=", 7)) planes_every = atoi(argv[a] + 7);
@@ -1667,6 +2453,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "early-depth")) early_depth = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;
+		else if (!strcmp(argv[a], "tablecbv")) table_cbv = true;
+		else if (!strcmp(argv[a], "multicopy")) multi_copy = true;
+		else if (!strcmp(argv[a], "multicopy=2")) { multi_copy = true; multi_copy_run = 2; }
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
 		else if (!strcmp(argv[a], "rootsig12")) root_signature_11 = root_signature_12 = true;
 		else if (!strcmp(argv[a], "rootsig11-gap")) root_signature_11 = root_signature_gap = true;
@@ -1681,7 +2470,10 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "converted-ps-file=", 18)) { use_dxil = true; game_converted_ps = true; converted_ps_file = argv[a] + 18; }
 		else if (!strcmp(argv[a], "probe-dxbc-conversion")) probe_converter = true;
 		else if (!strncmp(argv[a], "convert-dxbc-file=", 18)) convert_dxbc_path = argv[a] + 18;
+		else if (!strncmp(argv[a], "compile-ps=", 11)) compile_ps_path = argv[a] + 11;	// local change 2026-12-09 (h2)
 		else if (!strncmp(argv[a], "probe-shader=", 13)) probe_shader = argv[a] + 13;
+		else if (!strncmp(argv[a], "game-vs=", 8)) game_vs_path = argv[a] + 8;	// local change 2026-12-09 (h2)
+		else if (!strncmp(argv[a], "game-ps=", 8)) game_ps_path = argv[a] + 8;	// local change 2026-12-09 (h2)
 		else if (!strncmp(argv[a], "table=", 6)) TABLE = atoi(argv[a] + 6);
 		else if (!strncmp(argv[a], "heap=", 5)) GPU_HEAP_DESCRIPTORS = atoi(argv[a] + 5);
 		else if (!strcmp(argv[a], "profile")) profile = true;
@@ -1704,6 +2496,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "bc7-mip")) bc7_fixture = true;
 		else if (!strcmp(argv[a], "lowmip")) lowmip_test = true;
 		else if (!strcmp(argv[a], "decay")) decay = true;
+		else if (!strcmp(argv[a], "secondmip")) secondmip_test = true;
 		else if (!strncmp(argv[a], "evictstop=", 10)) evict_stop = atoi(argv[a] + 10);
 		else if (!strncmp(argv[a], "appear=", 7)) appear_frames = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "rereach=", 8)) rereach = atoi(argv[a] + 8);
@@ -1716,6 +2509,7 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "lockstep=", 9)) { if (!lockstep.parse(argv[a] + 9)) return 1; }
 		else if (!strncmp(argv[a], "block=", 6)) lockstep.block = max(1, atoi(argv[a] + 6));
 		else if (!strncmp(argv[a], "times=", 6)) times_path = argv[a] + 6;
+		else if (!strncmp(argv[a], "late=", 5)) late_every = atoi(argv[a] + 5);
 		else {
 			printf("unknown argument %s\n", argv[a]);
 			return 1;
@@ -1725,6 +2519,10 @@ int main(int argc, char **argv)
 	// The members of a ring take as many turns, so they need as many timed frames
 	if (lockstep.on() && (min_ms || appear_frames || frame_count <= warmup)) {
 		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
+		return 1;
+	}
+	if (multi_copy_run == 2 && root_signature_gap) {
+		printf("multicopy=2 and rootsig11-gap cannot be combined (the sources of the gap are not adjacent in a range of 2)\n");
 		return 1;
 	}
 	if (scene_queue_mode && side_test) {
@@ -1738,6 +2536,11 @@ int main(int argc, char **argv)
 	}
 	if (convert_dxbc_path) {
 		convert_dxbc_file_to_dxil(convert_dxbc_path);
+		return 0;
+	}
+	// local change 2026-12-09 (h2): compile-ps=FILE.hlsl, before any device or d3d11.dll
+	if (compile_ps_path) {
+		compile_ps_file(compile_ps_path);
 		return 0;
 	}
 	if (dump_sampler) {
@@ -1767,10 +2570,20 @@ int main(int argc, char **argv)
 
 		GetModuleFileNameW(NULL, path, MAX_PATH);
 		wcscpy_s(wcsrchr(path, L'\\') + 1, 16, L"d3d11.dll");
-		if (!LoadLibraryW(path)) {
+		HMODULE loaded = LoadLibraryW(path);
+		if (!loaded) {
 			printf("could not load %ls: %lu\n", path, GetLastError());
 			return 1;
 		}
+		// local change 2026-12-08 (h1): fake-key=VK
+		fake_key_frame = key_frame;
+		if (fake_key && !hook_get_async_key_state(loaded)) {
+			printf("fake-key: d3d11.dll has no import of GetAsyncKeyState from user32.dll\n");
+			return 1;
+		}
+	} else if (fake_key) {
+		printf("fake-key: only with d3d11.dll\n");
+		return 1;
 	}
 
 	if (markers) {
@@ -1962,6 +2775,8 @@ int main(int argc, char **argv)
 	create_pipelines();
 	if (probe_shader)
 		register_probe_shader();
+	if (game_vs_path || game_ps_path)	// local change 2026-12-09 (h2): game-vs/game-ps
+		register_game_shaders();
 	create_scene(mesh_count);
 	if (appear_frames) {
 		int groups = 0;
@@ -2029,10 +2844,28 @@ int main(int argc, char **argv)
 				return 1;
 		}
 		if (pause_ms && f == pause_frame) {
+			// v17.1, pause-spin: another thread is busy for the time this one sleeps
+			HANDLE spinner = pause_spin ? CreateThread(NULL, 0, spin_for, &pause_ms, 0, NULL) : NULL;
 			Sleep(pause_ms);
+			if (spinner) {
+				WaitForSingleObject(spinner, INFINITE);
+				CloseHandle(spinner);
+			}
 			SYSTEMTIME time;
 			GetLocalTime(&time);
 			printf("resumed [%02u:%02u:%02u.%03u]\n", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
+		}
+		if (burn_ms && f == burn_frame) {
+			// v17.1: busy for burn_ms on this thread, the one that calls Present, between the
+			// Present of frame f - 1 and that of frame f
+			LARGE_INTEGER burn_start, burn_now;
+			QueryPerformanceCounter(&burn_start);
+			do {
+				QueryPerformanceCounter(&burn_now);
+			} while ((burn_now.QuadPart - burn_start.QuadPart) * 1000 < (LONGLONG)burn_ms * freq.QuadPart);
+			SYSTEMTIME time;
+			GetLocalTime(&time);
+			printf("burned [%02u:%02u:%02u.%03u]\n", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
 		}
 		int in_window = appear_frames && f >= warmup ? (int)((f - warmup) % appear_frames) : -1;
 		visible_group = appear_frames && f >= warmup ? (int)((f - warmup) / appear_frames) % appear_groups : -1;
@@ -2065,6 +2898,8 @@ int main(int argc, char **argv)
 
 		wait_for(frame->fence);
 		current_frame = f;
+		if (late_every && f && !(f % late_every))
+			create_pipeline((f / late_every - 1) % PIPELINES, f / late_every + 1);
 		while (!new_textures.empty() && new_textures.front().first + NEW_TEXTURE_FRAMES <= f) {
 			new_textures.front().second->Release();
 			new_textures.pop_front();
@@ -2191,6 +3026,27 @@ int main(int argc, char **argv)
 				CHECK(copy_queue->Signal(copy_fence, ++copy_fence_value));
 				CHECK(queue->Wait(copy_fence, copy_fence_value));
 			}
+		}
+
+		// secondmip: the top mip of TEST_SECONDMIP only comes now
+		if (secondmip_test && f == SECONDMIP_TOP_FRAME) {
+			D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+			void *texels;
+			UINT64 at;
+
+			// Texture data has to start at a multiple of 512 bytes
+			ring_at = (ring_at.load() + 511) & ~511ull;
+			at = ring_alloc(frame, (UINT64)SECONDMIP_SIZE * SECONDMIP_SIZE * 4, &texels);
+			secondmip_texels((UINT*)texels, SECONDMIP_SIZE, 0);
+			transition(lists[0], textures[TEST_SECONDMIP], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+			dst.pResource = textures[TEST_SECONDMIP];
+			dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+			src.pResource = frame->ring;
+			src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			src.PlacedFootprint.Offset = at;
+			src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, SECONDMIP_SIZE, SECONDMIP_SIZE, 1, SECONDMIP_SIZE * 4 };
+			lists[0]->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
+			transition(lists[0], textures[TEST_SECONDMIP], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 		}
 
 		// What the mods matched or did not is written again with other
@@ -2560,6 +3416,260 @@ int main(int argc, char **argv)
 				D3D12_RESOURCE_STATE_COMMON, NULL, IID_PPV_ARGS(slot)));
 		}
 
+		// And heaps that come and go (local, v13.4): the loader counts what
+		// the game creates and destroys, see check.sh allocs
+		for (i = 0; i < heap_churn; i++) {
+			static ID3D12Heap *transient_heaps[8][BACK_BUFFERS];
+			ID3D12Heap **slot = &transient_heaps[i % 8][index];
+			D3D12_HEAP_DESC desc = {};
+
+			if (*slot)
+				(*slot)->Release();
+			desc.SizeInBytes = 65536 * (1 + (f + i) % 2);
+			desc.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+			desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+			CHECK(device->CreateHeap(&desc, IID_PPV_ARGS(slot)));
+		}
+
+		// And "pages" (local, v13.5): upload heaps as the game's allocator makes
+		// and drops them, which the loader keeps and hands back (check.sh pool).
+		// Each holds a placed buffer at offset 0 that is written here, copied
+		// from by the GPU and read again when its turn comes round: a heap
+		// that was handed to two holders at once has the other one's words.
+		// A page is held PAGE_HOLD (12) frames, longer than the loader's rest
+		// of 6 presents, so a pool that lacks one of its rules hands on a heap
+		// that is still held. pages-early: the last page gives up its heap as
+		// soon as its buffer is made, a buffer alive in a heap nobody holds,
+		// which only the count of placed resources protects. pages-late: the
+		// first page gets its buffer PAGE_LATE frames after its heap, a heap
+		// held with nothing in it across presents, which only the reference
+		// count protects. pages-gap=N: the rest itself, a heap that was let go
+		// must not come back sooner than N frames later.
+		// Not in the first frame: the loader follows a heap only once presents
+		// come, and the address of a heap that is really destroyed can be the
+		// next new heap's at once, which pages-gap would take for a hand-back.
+		// v16.1, pages-zeroed: the heaps are made with flags 0 (zeroed). Each holder
+		// writes a 64 byte stamp near the start (byte 40960, through its page buffer),
+		// the middle (64 KB window at the middle, 12288 bytes in) and the end (the
+		// last 64 KB window: 30000 bytes in, and the heap's last 64 bytes) through
+		// temporary placed buffers, and remembers where in a table keyed by the heap.
+		// Right after CreateHeap returns a heap, before anything is written into it,
+		// zero_check reads back through placed buffers (Map with a read range of just
+		// those bytes) the first, middle and last 256 bytes and every stamp's place:
+		// all must be zero, the system's fresh heap as much as one the loader's pool
+		// hands back (which must have zeroed it) - FAILED page zero.
+		if (page_churn && f) {
+			const UINT PAGE_HOLD = 12;
+			const UINT PAGE_LATE = 8;
+			const UINT PAGE_WORDS = 1024;
+			struct Page { ID3D12Heap *heap; ID3D12Resource *buffer; UINT *words; UINT stamp; ID3D12Heap *was; };
+			struct Gone { ID3D12Heap *heap; UINT frame; };
+			static Page pages[8][PAGE_HOLD];
+			static Gone gone[256];
+			static UINT gone_count;
+			static ID3D12Resource *page_sink;
+			UINT word;
+			// v16.1: where the stamps of a heap are, keyed by the heap's address
+			const UINT64 heap_bytes = (UINT64)page_mb << 20;
+			const UINT64 WIN = 65536;
+			const UINT STAMP_LEN = 64;
+			struct Stamped { ID3D12Heap *heap; UINT64 offset[4]; UINT count; };
+			static Stamped stamped[256];
+
+			if (!page_sink)
+				page_sink = create_buffer(65536, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+
+			// v16.1: a placed 64 KB buffer of the harness at a window of the heap
+			auto window_buffer = [&](ID3D12Heap *heap, UINT64 base) -> ID3D12Resource* {
+				D3D12_RESOURCE_DESC desc = {};
+				ID3D12Resource *buffer = NULL;
+
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = WIN;
+				desc.Height = 1;
+				desc.DepthOrArraySize = 1;
+				desc.MipLevels = 1;
+				desc.SampleDesc.Count = 1;
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				CHECK(device->CreatePlacedResource(heap, base, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&buffer)));
+				return buffer;
+			};
+			// v16.1: the stamps of a holder (pages-zeroed): start through the page's own
+			// mapped buffer, middle and end through temporary ones
+			auto stamp_heap = [&](Page *page) {
+				const UINT64 mid_base = (heap_bytes / 2) & ~(WIN - 1);
+				const UINT64 end_base = heap_bytes - WIN;
+				Stamped *entry = NULL;
+				UINT64 offsets[4] = { 40960, mid_base + 12288, end_base + 30000, heap_bytes - STAMP_LEN };
+				UINT64 bases[4] = { 0, mid_base, end_base, end_base };
+
+				for (UINT e = 0; e < 256 && !entry; e++)
+					if (stamped[e].heap == page->heap)
+						entry = &stamped[e];
+				for (UINT e = 0; e < 256 && !entry; e++)
+					if (!stamped[e].heap)
+						entry = &stamped[e];
+				if (!entry)
+					entry = &stamped[0];
+				entry->heap = page->heap;
+				entry->count = 4;
+				for (UINT k = 0; k < 4; k++) {
+					entry->offset[k] = offsets[k];
+					if (!k) {
+						memset((BYTE*)page->words + offsets[k], 0xA5, STAMP_LEN);
+					} else {
+						ID3D12Resource *buffer = window_buffer(page->heap, bases[k]);
+						BYTE *bytes = NULL;
+
+						CHECK(buffer->Map(0, NULL, (void**)&bytes));
+						memset(bytes + (offsets[k] - bases[k]), 0xA5, STAMP_LEN);
+						buffer->Unmap(0, NULL);
+						buffer->Release();
+					}
+				}
+			};
+			// v16.1: the zero check on a heap CreateHeap has just returned (pages-zeroed)
+			auto zero_check = [&](ID3D12Heap *heap) {
+				const UINT64 mid_base = (heap_bytes / 2) & ~(WIN - 1);
+				const UINT64 end_base = heap_bytes - WIN;
+				UINT64 bases[3] = { 0, mid_base, end_base };
+				UINT64 offsets[16], lengths[16];
+				UINT n = 0;
+				Stamped *entry = NULL;
+
+				offsets[n] = 0; lengths[n++] = 256;
+				offsets[n] = heap_bytes / 2; lengths[n++] = 256;
+				offsets[n] = heap_bytes - 256; lengths[n++] = 256;
+				for (UINT e = 0; e < 256 && !entry; e++)
+					if (stamped[e].heap == heap)
+						entry = &stamped[e];
+				if (entry) {
+					for (UINT k = 0; k < entry->count && n < 16; k++) {
+						offsets[n] = entry->offset[k]; lengths[n++] = STAMP_LEN;
+					}
+					entry->heap = NULL;
+				}
+				for (UINT w = 0; w < 3; w++) {
+					ID3D12Resource *buffer = window_buffer(heap, bases[w]);
+
+					for (UINT k = 0; k < n; k++) {
+						D3D12_RANGE range;
+						BYTE *bytes = NULL;
+
+						if (offsets[k] < bases[w] || offsets[k] + lengths[k] > bases[w] + WIN)
+							continue;
+						// a window that covers the same bytes as an earlier one reads them once
+						if (w && offsets[k] < bases[w - 1] + WIN)
+							continue;
+						range.Begin = (SIZE_T)(offsets[k] - bases[w]);
+						range.End = (SIZE_T)(range.Begin + lengths[k]);
+						CHECK(buffer->Map(0, &range, (void**)&bytes));
+						for (UINT64 b = 0; b < lengths[k]; b++) {
+							if (bytes[range.Begin + b]) {
+								printf("FAILED page zero: byte %llu of a heap of %llu bytes reads 0x%02x at frame %u\n", offsets[k] + b, heap_bytes, bytes[range.Begin + b], f);
+								fflush(stdout);
+								ExitProcess(1);
+							}
+						}
+						D3D12_RANGE none = { 0, 0 };
+						buffer->Unmap(0, &none);
+					}
+					buffer->Release();
+				}
+			};
+
+			// "was" is only the address of the heap, for the record of heaps let go:
+			// it is never used as a heap.
+			auto place_buffer = [&](Page *page, UINT n) {
+				D3D12_RESOURCE_DESC desc = {};
+
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = 65536;
+				desc.Height = 1;
+				desc.DepthOrArraySize = 1;
+				desc.MipLevels = 1;
+				desc.SampleDesc.Count = 1;
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				CHECK(device->CreatePlacedResource(page->heap, 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&page->buffer)));
+				CHECK(page->buffer->Map(0, NULL, (void**)&page->words));
+				page->stamp = (f * 8 + n) * 4096;
+				for (UINT w = 0; w < PAGE_WORDS; w++)
+					page->words[w] = page->stamp + w;
+				lists[0]->CopyBufferRegion(page_sink, 0, page->buffer, 0, PAGE_WORDS * 4);
+				if (page_zeroed)
+					stamp_heap(page);	// v16.1
+			};
+
+			// A: let go of the page of PAGE_HOLD frames ago, make its new heap
+			for (i = 0; i < page_churn; i++) {
+				Page *page = &pages[i % 8][f % PAGE_HOLD];
+				D3D12_HEAP_DESC heap_desc = {};
+
+				if (page->heap || page->buffer) {
+					if (page->buffer) {
+						for (word = 0; word < PAGE_WORDS; word++) {
+							if (page->words[word] != page->stamp + word) {
+								printf("FAILED page data: word %u of the page stamped %u reads %u\n", word, page->stamp, page->words[word]);
+								fflush(stdout);
+								ExitProcess(1);
+							}
+						}
+						page->buffer->Release();
+						page->buffer = NULL;
+					}
+					gone[gone_count % 256].heap = page->was;
+					gone[gone_count % 256].frame = f;
+					gone_count++;
+					if (page->heap) {
+						page->heap->Release();
+						page->heap = NULL;
+					}
+				}
+				heap_desc.SizeInBytes = heap_bytes;	// v16.1: pages-mb (4 MB by default)
+				heap_desc.Properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+				heap_desc.Flags = page_zeroed ? D3D12_HEAP_FLAG_NONE : D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;	// v16.1
+				CHECK(device->CreateHeap(&heap_desc, IID_PPV_ARGS(&page->heap)));
+				if (page_zeroed)
+					zero_check(page->heap);	// v16.1
+				page->was = page->heap;
+				page->buffer = NULL;
+				if (page_gap) {
+					UINT filled = min(gone_count, 256u);
+
+					for (UINT g = 1; g <= filled; g++) {
+						Gone *old = &gone[(gone_count - g) % 256];
+
+						if (old->heap != page->heap)
+							continue;
+						if (f - old->frame < page_gap) {
+							printf("FAILED page gap: a heap let go at frame %u came back at frame %u, sooner than %u frames\n", old->frame, f, page_gap);
+							fflush(stdout);
+							ExitProcess(1);
+						}
+						break;
+					}
+				}
+			}
+			// B: the buffers, the first page's PAGE_LATE frames later with pages-late
+			for (i = 0; i < page_churn; i++) {
+				Page *page = &pages[i % 8][f % PAGE_HOLD];
+
+				if (page_late && i == 0)
+					continue;
+				place_buffer(page, i);
+				if (page_early && i == page_churn - 1) {
+					page->heap->Release();
+					page->heap = NULL;
+				}
+			}
+			if (page_late && f >= PAGE_LATE) {
+				Page *late = &pages[0][(f - PAGE_LATE) % PAGE_HOLD];
+
+				if (late->heap && !late->buffer)
+					place_buffer(late, 0);
+			}
+		}
+
 		if (offscreen)
 			transition(lists[0], side_target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		else
@@ -2637,13 +3747,56 @@ int main(int argc, char **argv)
 				constants[2] = 0.035f;
 				constants[3] = 0.05f;
 				constants[4] = constants[5] = constants[6] = constants[7] = 1.0f;
+				// The tint of the mesh the table's CBV gives, see table_cbv
+				if (table_cbv) {
+					constants[8] = 0.55f + (m % 5) * 0.1f;
+					constants[9] = 0.55f + (m % 7) * 0.06f;
+					constants[10] = 0.5f + (m % 3) * 0.2f;
+					constants[11] = 1.0f;
+				}
 
 				// The views of the material, copied to where the
 				// shaders will find them
-				UINT span = TABLE + (root_uav ? 1 : 0);
+				UINT span = TABLE + (root_uav ? 1 : 0) + (table_cbv ? 1 : 0);
 				UINT cursor = (gpu_cursor.fetch_add(1) % (GPU_HEAP_DESCRIPTORS / span)) * span;
 				dest.ptr = gpu_cpu_start.ptr + (SIZE_T)cursor * view_size;
 				table.ptr = gpu_start.ptr + (UINT64)cursor * view_size;
+				if (multi_copy) {
+					// The same descriptors as the else branch copies, in one call
+					// (2026-12-03). The arrays are sized by TABLE.
+					D3D12_CPU_DESCRIPTOR_HANDLE dests[2];
+					UINT dest_sizes[2], d = 0;
+					std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> srcs;
+					std::vector<UINT> src_sizes;
+					SIZE_T src0 = cpu_start.ptr + (SIZE_T)(mesh->texture % (TEXTURES - 1)) * view_size;
+
+					if (root_signature_gap) {
+						dests[d] = dest;
+						dest_sizes[d++] = 1;
+						dests[d] = { dest.ptr + 3 * (SIZE_T)view_size };
+						dest_sizes[d++] = 1;
+						srcs.push_back({ src0 });
+						srcs.push_back({ src0 + view_size });
+					} else {
+						UINT n = max(TABLE, 2u);
+						dests[d] = dest;
+						dest_sizes[d++] = n;
+						if (multi_copy_run == 2) {
+							srcs.push_back({ src0 });
+							src_sizes.push_back(2);
+						} else {
+							srcs.push_back({ src0 });
+							srcs.push_back({ src0 + view_size });
+						}
+						for (t = 2; t < n; t++)
+							srcs.push_back({ cpu_start.ptr + (SIZE_T)((mesh->texture + t) % TEXTURES) * view_size });
+						// ranges of one after the first range
+						src_sizes.resize(srcs.size(), 1);
+					}
+					device->CopyDescriptors(d, dests, dest_sizes, (UINT)srcs.size(), srcs.data(),
+						multi_copy_run == 2 ? src_sizes.data() : NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					multi_copy_calls++;
+				} else {
 				device->CopyDescriptorsSimple(root_signature_gap ? 1 : 2, dest, { cpu_start.ptr + (SIZE_T)(mesh->texture % (TEXTURES - 1)) * view_size },
 					D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 				if (root_signature_gap)
@@ -2653,12 +3806,19 @@ int main(int argc, char **argv)
 						{ cpu_start.ptr + (SIZE_T)((mesh->texture + t) % TEXTURES) * view_size },
 						D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 				}
+				}
 				if (root_uav) {
 					D3D12_UNORDERED_ACCESS_VIEW_DESC empty = {};
 					empty.Format = DXGI_FORMAT_R32_UINT;
 					empty.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 					empty.Buffer.NumElements = WIDTH * HEIGHT;
 					device->CreateUnorderedAccessView(game_uav_buffer, NULL, &empty, { dest.ptr + (SIZE_T)TABLE * view_size });
+				}
+				// Created where the table is, the way engines make the
+				// CBVs of their draws, rather than copied there
+				if (table_cbv) {
+					D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = { frame->ring->GetGPUVirtualAddress() + at, 256 };
+					device->CreateConstantBufferView(&cbv, { dest.ptr + (SIZE_T)(span - 1) * view_size });
 				}
 
 				state->IASetVertexBuffers(0, 3, views);
@@ -2692,6 +3852,8 @@ int main(int argc, char **argv)
 
 		if (probe_shader && f > 0)
 			draw_probe_shader(lists[1]);
+		if (game_pipeline && f > 0)	// local change 2026-12-09 (h2): game-vs/game-ps
+			draw_game_shaders(lists[1]);
 		if (offscreen && !scene_queue_mode) {
 			transition(lists[1], side_target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2813,7 +3975,7 @@ int main(int argc, char **argv)
 				marker_failure_reported = true;
 			}
 		}
-		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		CHECK(swap_chain->Present(present_interval, present_interval ? 0 : DXGI_PRESENT_ALLOW_TEARING));
 		if (interleave)
 			deferred_generated = f >= GENERATED_FROM ? generated_presents : 0;
 		else
@@ -2935,6 +4097,8 @@ int main(int argc, char **argv)
 	}
 	if (contend)
 		printf("  contend: %u rounds of making and releasing 80 MB\n", contend_rounds.load());
+	if (multi_copy)
+		printf("multicopy: %u CopyDescriptors calls\n", multi_copy_calls.load());
 	if (scene_failures)
 		printf("FAILED to give %u parts of the scene their hashes\n", scene_failures);
 	if (debug)

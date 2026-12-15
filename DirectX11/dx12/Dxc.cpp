@@ -25,6 +25,10 @@ using Microsoft::WRL::ComPtr;
 
 static DxcCreateInstanceProc create_instance;
 static uint64_t cache_identity;
+// local change 2026-12-13 (v23.0): kept next to his cache_identity, see Dx12DxcIdentity.
+// v12.3; v15.0: dxc_identity (was identity): under C++20 and
+// later std::identity and his using namespace std make the old name ambiguous.
+static UINT64 dxc_identity;
 
 static bool load()
 {
@@ -53,6 +57,13 @@ static bool load()
 		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL or SPIR-V\n", path);
 		return false;
 	}
+	{
+		// v12.3, see Dx12DxcIdentity
+		const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER*)dll;
+		const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS*)((const BYTE*)dll + dos->e_lfanew);
+
+		dxc_identity = (UINT64)nt->FileHeader.TimeDateStamp << 32 | nt->OptionalHeader.SizeOfImage;
+	}
 	create = (DxcCreateInstanceProc)GetProcAddress(dll, "DxcCreateInstance");
 	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
 		Dx12DumpNote("*** %S could not be set up: the shaders of mods cannot be compiled to DXIL or SPIR-V\n", path);
@@ -73,6 +84,16 @@ static bool load()
 	}
 	Dx12DumpNote("Loaded %S\n", path);
 	return true;
+}
+
+// local change 2026-12-13 (v23.0): his v3.2.0 (d3a8c475) has no compiler_lock
+// and load() no longer remembers that it ran: it runs once, for
+// Dx12DxcAvailable. For his DXIL patch cache key without the loader's own
+// link time (with DXIL_PATCH_REVISION in DxilPatch.h): DxilPatchCache.cpp
+// is its only caller.
+UINT64 Dx12DxcIdentity()
+{
+	return Dx12DxcAvailable() ? dxc_identity : 0;
 }
 
 bool Dx12DxcAvailable()
