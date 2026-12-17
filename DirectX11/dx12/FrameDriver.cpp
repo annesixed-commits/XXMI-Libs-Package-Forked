@@ -8,6 +8,7 @@
 #include "DrawPath.h"
 #include "FrameBoundary.h"
 #include "PresentTimeline.h"
+#include "ResourcesAhead.h"	// local change 2026-12-14 (v23.1)
 #include "ShimContext.h"
 #include "ShimDevice.h"
 #include "ShimObjects.h"
@@ -181,6 +182,13 @@ static unsigned presentation_generation;
 static bool present_has_presentation;
 static unsigned locals_generation;
 static std::vector<float*> present_locals;
+// v23.3 T4: the addresses of the globals' values, in command_list_globals'
+// order, as of command_list_globals_version globals_built_at: take_snapshot
+// walked the map node by node every frame (~600 globals, 1.9% of the loader).
+// Rebuilt from the map whenever it changed (see CommandList.h), so the
+// snapshot's pairs are the same, in the same order, as walking it each time.
+static uint64_t globals_built_at;
+static std::vector<float*> globals_values;
 // For CommandListFrame::limit_frame, apart from any FRAME_NUMBER
 static unsigned presentation_serial = 0x80000000u;
 
@@ -251,10 +259,19 @@ static void take_snapshot()
 		CommandListCollectLocalVariables(&G->present_command_list, present_locals);
 		CommandListCollectLocalVariables(&G->post_present_command_list, present_locals);
 	}
+	// v23.3 T4: the map is walked only when it changed; the size check also
+	// catches a change that did not move the version
+	if (globals_built_at != command_list_globals_version || globals_values.size() != command_list_globals.size()) {
+		globals_built_at = command_list_globals_version;
+		globals_values.clear();
+		globals_values.reserve(command_list_globals.size());
+		for (auto &variable : command_list_globals)
+			globals_values.push_back(&variable.second.fval);
+	}
 	snapshot.values.clear();
-	snapshot.values.reserve(command_list_globals.size() + present_locals.size());
-	for (auto &variable : command_list_globals)
-		snapshot.values.emplace_back(&variable.second.fval, variable.second.fval);
+	snapshot.values.reserve(globals_values.size() + present_locals.size());
+	for (float *variable : globals_values)	// v23.3 T4: was the walk of command_list_globals
+		snapshot.values.emplace_back(variable, *variable);
 	for (float *variable : present_locals)
 		snapshot.values.emplace_back(variable, *variable);
 	snapshot.params = G->iniParams;
@@ -546,7 +563,13 @@ void FrameReloadConfig()
 	config_generation++;
 	invalidate_replay();
 	invalidate_snapshot();
-	if (!ReloadConfig(dx12_shim->hacker_device))
+	// local change 2026-12-14 (v23.1): the queue of textures to make ahead is
+	// dropped before the config changes under it and built again (at the next
+	// pump) after a load that succeeded, see ResourcesAhead.h
+	ResourcesAheadConfigReloading();
+	const bool reloaded = ReloadConfig(dx12_shim->hacker_device);
+	ResourcesAheadConfigReloaded(reloaded);
+	if (!reloaded)
 		return;
 	// Vulkan's pipeline filters also retain expressions from the previous command lists.
 	Dx12DrawPathConfigReloaded();
@@ -640,6 +663,10 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);
 		if (new_frame) {
+			// local change 2026-12-14 (v23.1): before the original Present, so that the
+			// work comes out of a frame limiter's sleep in it; see ResourcesAhead.h
+			if (!dx12_mods_disabled && !ShimNative())
+				ResourcesAheadPump();
 			if (!dx12_mods_disabled)
 				CustomShader::prepare_dxc_shaders();
 			presenting->prepare_pipelines();

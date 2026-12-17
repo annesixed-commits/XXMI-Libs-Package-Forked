@@ -2,6 +2,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>	// local change 2026-12-08 (h1): shaders_noted
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,8 @@ static std::vector<DumpedTexture> textures;
 static std::unordered_map<ID3D12Resource*, size_t> texture_index;
 static UINT textures_written, textures_failed;
 static bool links_failed;
+// local change 2026-12-08 (h1): by hash, the shaders this capture has written the file of or noted as not kept
+static std::unordered_set<UINT64> shaders_noted;
 
 static void begin()
 {
@@ -62,6 +65,7 @@ static void begin()
 	draw_number = 0;
 	textures_written = textures_failed = 0;
 	links_failed = false;
+	shaders_noted.clear();	// local change 2026-12-08 (h1)
 
 	swprintf_s(path, MAX_PATH, L"%ls\\log.txt", capture_path.c_str());
 	wfopen_ensuring_access(&log_file, path, L"w");
@@ -150,6 +154,84 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 	}
 }
 
+// local change 2026-12-08 (h1): FNV-1a 64 (offset basis 0xcbf29ce484222325, prime 0x100000001b3), for the
+// root signature line. Not util.h's fnv_64_buf, which is FNV-1 from 0 (the hash of the shaders).
+static UINT64 fnv1a_64(const BYTE *data, size_t size)
+{
+	UINT64 hash = 0xcbf29ce484222325ull;
+	size_t i;
+
+	for (i = 0; i < size; i++)
+		hash = (hash ^ data[i]) * 0x100000001b3ull;
+	return hash;
+}
+
+// local change 2026-12-08 (h1): for each graphics shader of the draw that this capture has not noted yet,
+// writes its bytes as the game gave them (Dx12ShaderInfo::bytecode) to <capture dir>\<hash>-<stage>.dxil,
+// .dxbc where they are not DXIL, with a line under the draw naming the file. Where the bytes were not kept
+// (they are kept with hunting on or dx12_keep_shader_bytecode, PipelineRegistry.cpp) the line says so.
+static void write_shaders(const Dx12PipelineInfo *pipeline)
+{
+	static const Dx12ShaderStage order[] = { DX12_STAGE_VS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_GS, DX12_STAGE_PS };
+	wchar_t name[64];
+	FILE *file;
+	bool written;
+
+	for (Dx12ShaderStage stage : order) {
+		const Dx12ShaderInfo *shader = pipeline->shaders[stage];
+
+		if (!shader || !shaders_noted.insert(shader->hash).second)
+			continue;
+		if (!shader->bytecode) {
+			if (log_file)
+				fprintf(log_file, "       %s=%016llx not kept (no bytes)\n", dx12_stage_names[stage], shader->hash);
+			continue;
+		}
+		swprintf_s(name, L"%016llx-%S.%ls", shader->hash, dx12_stage_names[stage],
+			Dx12BytecodeIsDxil(shader->bytecode, shader->size) ? L"dxil" : L"dxbc");
+		file = NULL;
+		wfopen_ensuring_access(&file, (capture_path + L"\\" + name).c_str(), L"wb");
+		written = file && fwrite(shader->bytecode, shader->size, 1, file) == 1;
+		if (file)
+			fclose(file);
+		if (log_file) {
+			fprintf(log_file, "       %s=%016llx %s %S\n", dx12_stage_names[stage], shader->hash,
+				written ? "written to" : "could not be written to", name);
+		}
+	}
+}
+
+// local change 2026-12-08 (h1): where the root signature has register b<reg> of space 0 for the stage, the VS
+// or the PS. Dx12LocateRegister finds it in a root CBV or a table, but not in root constants, which are looked
+// for here.
+static void log_cb_location(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, UINT reg)
+{
+	const D3D12_SHADER_VISIBILITY visibility = stage == DX12_STAGE_VS ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+	Dx12RegisterLocation location;
+	size_t i;
+
+	if (signature && Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, &location)) {
+		// Not in a table, it is a parameter of type D3D12_ROOT_PARAMETER_TYPE_CBV
+		if (location.table) {
+			fprintf(log_file, "       %s-b%u: table, parameter %u, offset %u\n", dx12_stage_names[stage], reg,
+				location.parameter, location.offset);
+		} else {
+			fprintf(log_file, "       %s-b%u: root CBV, parameter %u\n", dx12_stage_names[stage], reg, location.parameter);
+		}
+		return;
+	}
+	for (i = 0; signature && i < signature->parameters.size(); i++) {
+		const Dx12RootParameter *parameter = &signature->parameters[i];
+
+		if (parameter->type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && !parameter->space && parameter->reg == reg
+		    && (parameter->visibility == D3D12_SHADER_VISIBILITY_ALL || parameter->visibility == visibility)) {
+			fprintf(log_file, "       %s-b%u: root constants, parameter %Iu\n", dx12_stage_names[stage], reg, i);
+			return;
+		}
+	}
+	fprintf(log_file, "       %s-b%u: not in the root signature\n", dx12_stage_names[stage], reg);
+}
+
 void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool indexed, UINT count,
 		UINT instances, UINT start, INT base_vertex, UINT start_instance)
 {
@@ -182,6 +264,32 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 
 	for (stage = 0; stage < DX12_STAGE_CS; stage++)
 		dump_textures(list, pipeline, (Dx12ShaderStage)stage, suffix);
+
+	// local change 2026-12-08 (h1): after the draw's other lines, the files of its shaders (once a capture
+	// each), the root signature, and where that has the b registers the VS and the PS declare in space 0
+	write_shaders(pipeline);
+	if (log_file) {
+		static const Dx12ShaderStage cb_stages[] = { DX12_STAGE_VS, DX12_STAGE_PS };
+		const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, false);
+		UINT64 cbvs;
+
+		if (signature)
+			fprintf(log_file, "       root signature %016llx\n", fnv1a_64(signature->blob.data(), signature->blob.size()));
+		else
+			fprintf(log_file, "       root signature none\n");
+		for (Dx12ShaderStage cb_stage : cb_stages) {
+			const Dx12ShaderInfo *shader = pipeline->shaders[cb_stage];
+
+			if (!shader)
+				continue;
+			if (!shader->reflected) {
+				fprintf(log_file, "       %s-b registers not known (the shader could not be read)\n", dx12_stage_names[cb_stage]);
+				continue;
+			}
+			for (cbvs = shader->cbv; _BitScanForward64(&slot, cbvs); cbvs &= cbvs - 1)
+				log_cb_location(signature, cb_stage, (UINT)slot);
+		}
+	}
 }
 
 // What a copy of one plane of a depth stencil texture comes as

@@ -81,4 +81,6 @@ bool QueryLocalMemory(ID3D11Device *device, DXGI_QUERY_VIDEO_MEMORY_INFO *info);
 void ReleaseSharedFileResources(ID3D11Device *device = nullptr);
 
 void StartResourceFilePrefetch(const std::wstring &directory, bool warm_opens);
+// local change 2026-12-14 (v23.1): records a file as used (d3dx_resource_prefetch.txt)
+void NoteResourceFileUsed(const std::wstring &path);
 void StopResourceFilePrefetch();
