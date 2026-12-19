@@ -1,3 +1,5 @@
+// local change 2026-12-05 (v17): every test of the spike log's threshold in this file is hot()
+// (= threshold && !light, profiling.h): with [Logging] spike_log_light nothing here runs.
 #include "Dx12GpuTiming.h"
 
 #include <atomic>
@@ -455,7 +457,7 @@ Dx12TimedExecution::Dx12TimedExecution(ID3D12CommandQueue *original, bool ours, 
 {
 	Submission submission;
 
-	if (!Profiling::Spike::threshold || !count || !(queue = queue_timing(original)))
+	if (!Profiling::Spike::hot() || !count || !(queue = queue_timing(original)))
 		return;
 
 	AcquireSRWLockExclusive(&queue->lock);
@@ -516,7 +518,7 @@ Dx12TimedExecution::~Dx12TimedExecution()
 
 void Dx12GpuTimingEvent(ID3D12CommandQueue *queue, Dx12QueueEvent event)
 {
-	if (!Profiling::Spike::threshold)
+	if (!Profiling::Spike::hot())
 		return;
 	AcquireSRWLockShared(&queues_lock);
 	auto found = queues.find(queue);
@@ -527,14 +529,14 @@ void Dx12GpuTimingEvent(ID3D12CommandQueue *queue, Dx12QueueEvent event)
 
 void Dx12GpuTimingWaited(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value, bool mods)
 {
-	if (!Profiling::Spike::threshold || !fence || fence->GetCompletedValue() >= value)
+	if (!Profiling::Spike::hot() || !fence || fence->GetCompletedValue() >= value)
 		return;
 	Dx12GpuTimingEvent(queue, mods ? DX12_QUEUE_MOD_WAIT : DX12_QUEUE_GAME_WAIT);
 }
 
 void Dx12GpuTimingPresent()
 {
-	if (!Profiling::Spike::threshold)
+	if (!Profiling::Spike::hot())
 		return;
 
 	AcquireSRWLockExclusive(&frames_lock);
@@ -554,7 +556,7 @@ void Dx12GpuTimingPresent()
 
 void Dx12GpuTimingShimLine(ID3D12GraphicsCommandList *list)
 {
-	if (!Profiling::Spike::threshold || !Profiling::Spike::command_detail)
+	if (!Profiling::Spike::hot() || !Profiling::Spike::command_detail)
 		return;
 	const wchar_t *line = Profiling::Spike::command_line;
 	if (!line)

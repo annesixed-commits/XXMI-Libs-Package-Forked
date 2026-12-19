@@ -1405,7 +1405,9 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 	static bool from_staging_reported;
 	ShimResource *dst = &target->r, *src = &source->r;
 	const auto &dst_desc = target->mDesc, &src_desc = source->mDesc;
-	ID3D12Resource *game;
+	// local change 2026-12-18 (v24.0): a resolved game source selects the
+	// private copy without clearing the scope's game-list dependencies.
+	ID3D12Resource *game = nullptr;
 	UINT64 game_offset, game_bytes;
 	bool src_in_shadow, whole;
 
@@ -1426,11 +1428,18 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		if (!src->foreign_va || !Dx12FindBuffer(src->foreign_va, &upload, &upload_offset)
 		    || !Dx12GetResourceInfo(upload, &info) || info.heap_type != D3D12_HEAP_TYPE_UPLOAD
 		    || upload_offset >= info.desc.Width) {
-			Dx12ScopeUnsupported("to copy an untracked game buffer after skinning");
-			Dx12ScopeGameListFailed();
-			return;
+			// local change 2026-12-18 (v24.0): keep v19.1 for game_va and
+			// readable non-upload sources. Our list executes first, so it
+			// cannot overwrite a destination written on the game's list.
+			if (dst->foreign || Dx12PostSkinWrittenThisFrame(dst) ||
+			    !(game = game_source(src, &game_offset, &game_bytes)) || src_offset >= game_bytes) {
+				Dx12ScopeUnsupported("to copy an untracked game buffer after skinning");
+				Dx12ScopeGameListFailed();
+				return;
+			}
+		} else {
+			upload_bytes = info.desc.Width - upload_offset;
 		}
-		upload_bytes = info.desc.Width - upload_offset;
 	}
 	if (!ShimUploadShadow(src, src_offset, size) || (dst->vk && !ShimUploadShadow(dst, 0, UINT64_MAX))) {
 		if (game_list)
@@ -1463,7 +1472,9 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		return;
 	}
 
-	if (game_list && !dst->cpu_only) {
+	// local change 2026-12-18 (v24.0): only the validated private source
+	// bypasses game recording. Staging and promotion errors still fail above.
+	if (game_list && !game && !dst->cpu_only) {
 		if (src == dst)
 			return;
 		Dx12GameListResources resources(game_list);
@@ -1483,7 +1494,8 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 			available = upload_bytes;
 			Dx12ShimPin(game_list, upload);
 		} else if (src->foreign) {
-			backing = Dx12ScopeSkinSource(src->skin_va, &available);
+			// local change 2026-12-18 (v24.0): distinguish copy misses from shader views.
+			backing = Dx12ScopeSkinSource(src->skin_va, &available, Dx12SkinRead::Copy);
 			if (!backing) {
 				Dx12ScopeGameListFailed();
 				return;
@@ -1548,7 +1560,11 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		ShimWriteBuffer(dst, dst_offset, src->shadow.data() + src_offset, size);
 	} else if (ShimNative()) {
 		VkShimCopyBuffer(dst, dst_offset, src, src_offset, size);
-	} else if (dst->resource && (game = game_source(src, &game_offset, &game_bytes))) {
+	// local change 2026-12-18 (v24.0): share the bounds and transition path
+	// with ordinary game-buffer copies, reusing any source resolved above;
+	// dst->resource is required either way (the outside code check of 12-18:
+	// a source resolved above must not reach CopyBufferRegion without it).
+	} else if (dst->resource && (game || (game = game_source(src, &game_offset, &game_bytes)))) {
 		// Reading past the end of the game's buffer fails our list's
 		// Close(), and executing that removes the device
 		if (src_offset >= game_bytes)
@@ -1557,8 +1573,14 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 			size = game_bytes - src_offset;
 			whole = false;
 		}
-		if (!Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, whole))
+		// local change 2026-12-18 (v24.0): ShimPrepareAccess renames pinned
+		// destinations. Never overwrite a backing still used by an earlier read.
+		if (!Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, whole) ||
+		    (game_list && game_list->mShimReads.contains(dst->resource))) {
+			if (game_list)
+				Dx12ScopeGameListFailed();
 			return;
+		}
 		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
 		Dx12ShimList()->CopyBufferRegion(dst->resource, dst_offset, game, game_offset + src_offset, size);
 	} else if (src->resource && dst->resource && src != dst) {

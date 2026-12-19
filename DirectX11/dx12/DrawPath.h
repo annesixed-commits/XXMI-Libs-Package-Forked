@@ -32,6 +32,9 @@ struct ShimState;
 // A compute shader of a mod normally goes to our own list, which is executed
 // before the game's. Copies and dispatches that consume the draw's skinned
 // vertices run on the game's list after skinning.
+// local change 2026-12-18 (v24.0): tracked upload copies follow the game
+// list. The v19.1 fallback reads other accessible game buffers on our list
+// only when the game list has not written the destination this frame.
 // A mod can read a constant buffer of the game, as those are
 // filled in by the time the game binds them. What it writes that a draw of
 // the game recorded earlier uses is written to another resource, so that the
@@ -174,7 +177,11 @@ Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderS
 bool Dx12ScopeGameListReady();
 void Dx12ScopeGameListFailed();
 void Dx12ScopeFailedUavs(ID3D11UnorderedAccessView *const *uavs, UINT64 used, bool on_game_list);
-ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);
+// local change 2026-12-18 (v24.0): guard v19.1 private copies against game-list writes
+// and distinguish stale copy reads from shader views.
+bool Dx12PostSkinWrittenThisFrame(const ShimResource *resource);
+enum class Dx12SkinRead { Copy, View };
+ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes, Dx12SkinRead use);
 bool Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);
 bool Dx12ScopeBeginPipelineChange();

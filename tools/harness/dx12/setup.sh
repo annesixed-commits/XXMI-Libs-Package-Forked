@@ -15,7 +15,11 @@ shift $(( $# < 2 ? $# : 2 ))
 rm -rf "$dir/Mods" "$dir/ShaderCache"
 bash ../common/install_dll.sh "$dir" "$dll" || exit 1
 cp bin/harness.exe bin/harness.pdb "$dir/" || exit 1
-python ../common/make_ini.py "$dir/d3dx.ini" System.check_foreground_window=0 "$@" || exit 1
+# Local change 2026-11-23 (v13.3): dx12_shader_regex_background = 0, where the DLL's default is 1 (a game shader
+# no cache file knows is patched on a thread of the loader's and shows unpatched for the frames that takes). The
+# checks run a few hundred frames and compare pictures and counts that assume the patch is there from the first
+# frame. check.sh dxil-background turns it on for its own runs; a setting given here after it wins.
+python ../common/make_ini.py "$dir/d3dx.ini" System.check_foreground_window=0 Rendering.dx12_shader_regex_background=0 "$@" || exit 1
 cp -r case/Mods "$dir/" || exit 1
 python make_overrides.py "$dir/Mods/overrides.ini" || exit 1
 echo "$dir ready"

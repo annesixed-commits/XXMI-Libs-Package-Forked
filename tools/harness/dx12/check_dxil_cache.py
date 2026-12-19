@@ -24,7 +24,9 @@ with tempfile.TemporaryDirectory() as folder:
                  "d3dcompiler_47.dll", "SPIRV-Tools-shared.dll"):
         shutil.copyfile(run / name, root / name)
     configure = [sys.executable, here.parent / "common/make_ini.py", root / "d3dx.ini",
-                 "System.check_foreground_window=0", "Hunting.dx12_dump_hashes=1"]
+                 "System.check_foreground_window=0", "Hunting.dx12_dump_hashes=1",
+                 # local change 2026-12-13 (v23.0): our loader thread off, as setup.sh does
+                 "Rendering.dx12_shader_regex_background=0"]
     subprocess.run(configure, check=True)
     mods = root / "Mods"
     shutil.copytree(here / "case/Mods", mods)

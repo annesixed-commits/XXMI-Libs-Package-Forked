@@ -16,6 +16,11 @@
 // Later writes and copies follow the track_texture_updates rules of
 // HackerContext.
 //
+// local change 2026-11-21 (v11.14): ZZZ uploads a texture's second mip a few
+// frames before its top mip, so until the top mip comes the second mip's hash
+// stands in, going by the texture of half the size whose top mip it is (the
+// mods' ...1024 sections), see second_mip_uploaded in TextureHash.cpp.
+//
 // The description is rebuilt from the D3D12 one. What D3D12 does not record
 // (bind flags, typeless formats chosen by a D3D11 renderer) is a guess, so the
 // format has variants that HashDump.cpp compares against the hashes in the
@@ -60,6 +65,9 @@ struct Dx12TextureUpload {
 	// carries on from
 	size_t hashed;
 	uint32_t crc;
+	// local change 2026-11-21 (v11.14): 1 for an upload of the second mip,
+	// whose hash stands in for the top mip's (see data_hash_levels)
+	UINT levels;
 };
 
 // For the command list proxy, before it forwards the call. uploads is the
@@ -89,8 +97,8 @@ bool Dx12HashUploadBytes(const BYTE *data, UINT64 total, UINT64 *hashed, uint32_
 void Dx12HashTextureUploadNow(const Dx12TextureUpload *upload);
 // Sets the hash a deferred upload came to, data_hash NULL for one that was
 // never executed, and the same for the copies recorded of the texture while it
-// was pending
-void Dx12TextureHashDone(ID3D12Resource *texture, UINT64 serial, UINT generation, const uint32_t *data_hash);
+// was pending. levels: the upload's (v11.14).
+void Dx12TextureHashDone(ID3D12Resource *texture, UINT64 serial, UINT generation, const uint32_t *data_hash, UINT levels = 0);
 // For a list reset or released without having been executed
 void Dx12AbandonTextureUploads(std::vector<Dx12TextureUpload> *uploads);
 
@@ -125,5 +133,8 @@ struct Dx12TextureStats {
 	// Uploads hashed in full when the copy was recorded although the option
 	// is on, as that fit the frame's budget
 	volatile LONG64 hashed_at_once;
+	// v11.14: second mips that came before the top mip and were hashed to
+	// stand in for it (at once or deferred), see second_mip_uploaded
+	volatile LONG64 second_mips;
 };
 extern Dx12TextureStats dx12_texture_stats;

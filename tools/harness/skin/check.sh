@@ -17,6 +17,7 @@ cases="0||bar low
 3||square
 4||square
 5||bar low
+5|links=1|bar low
 6||bar low
 7|second|bar low second
 8|drawfirst|low
@@ -78,7 +79,14 @@ cases="0||bar low
 57|second|bar low second
 58|second|bar low second
 59|skinmotion second|moved||59
-59|skinmotion second|moved-second-bone"
+59|skinmotion second|moved-second-bone
+91||bar low|green
+92|place|bar low"
+# Mode 5 with links=1 has a new vertex shader linked at every present from frame
+# 10 on, as while a game loads: the older mod's mesh has to stay the mod's
+# through those. Its skinned buffer is always the same one, which keeps the hash
+# it was given, so this does not show what a game's rotating skinned buffers
+# make of skinning starting over at each link (v11.13).
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -93,6 +101,19 @@ cases="0||bar low
 # Mode 9's weights are copied from GPU buffers whose data has a hash, which a
 # copy carries since the D3D12 shim follows them, so the square is the mod's;
 # the second mesh, of as many vertices, must stay the game's.
+# Mode 91 (local change 2026-12-09, h2; 28 until v3.0.1 took 27-60, 61 until
+# v3.0.2 took 61-64: the case line 91||bar low|green above)
+# is mode 13 with only ps = tint.hlsl in its [CustomShaderTint]: the game's
+# vertex shader draws the mod's mesh the loader skinned, and the custom shader
+# gives only the pixel shader, which has to be green. The game's draw shaders
+# are DXIL (build.bat compiles draw.hlsl with dxc.exe; skin.cpp's D3DCompile
+# is for the links=N pipelines only), so the loader compiles tint.hlsl again
+# with DXC (add_dxc_shaders): the path of an HLSL ps, not that of a compiled .dxil or
+# .dxbc file.
+# Mode 92 (local, v19.1; 27 until his v3.0.1 took 27-60, 62 until v3.0.2 took 61-64) copies vb0 and then vs-cb0 (a root constant buffer
+# with place) in its ...IB section, in the order of Alice's legA section: its
+# draw has to be made. v19.0 failed the section at the second copy and drew
+# nothing.
 
 spots() {
 	# skin.exe output -> the names of the spots drawn
@@ -145,6 +166,12 @@ else
 	echo 'mode 62: original non-indexed draw while mod skinning is pending: FAILED'
 	ok=0
 fi
+# // local change 2026-12-18 (v24.0): mode 93 copies skinned vb0, then default-heap vb1.
+# Expected before running with the same harness and mod on each loader
+#   v23.5    bar low, green
+#   3e6e60b1 no mod spots (second copy fails the scope)
+#   v24.0    bar low, green
+run_case 93 'copyuv' 'bar low' 'green' 60  # green comes from the copied vb1
 run_case 61 '' 'square rigid' '' 2
 run_case 63 '' 'square rigid' '' 2
 run_case 64 '' 'bar low' '' 2
@@ -153,6 +180,35 @@ run_case 62 'nonindexed' 'bar low' '' 3
 while IFS='|' read -r mode args want colour frames; do
 	run_case "$mode" "$args" "$want" "$colour" "$frames"
 done <<< "$cases"
+
+# local change 2026-12-17 (v23.5): with drawfirst each frame draws what the
+# frame before skinned and skins after that, so a mod's copy or view of the
+# skinned vertices (modes 24-26: copy vb0 / ref vb0, 92: Alice's legA order)
+# comes before this frame's skin. v23.4 refused that read ("frame mismatch") and
+# skipped the mod's draw: nothing drawn. Now the earlier frame's vertices are
+# used, as the draw paths use them: the piece is drawn at the bone position of
+# the frame before (even frames: moved, odd: moved-second-bone, the reverse of
+# the runs without drawfirst), and the report says so instead of a miss.
+while IFS='|' read -r mode args want frames; do
+	run_case "$mode" "$args" "$want" '' "$frames"
+	report=run/dx12_report.txt
+	# Every such read one frame old (not just the first): a lag of 3 frames would pass the spots too
+	if grep -aq '^Skinning: .* read used vertices skinned 1 frames before (v23\.5)' "$report" &&
+	    ! grep -a '^Skinning: .* read used vertices skinned' "$report" | grep -avqE $' 1 frames before \\(v23\\.5\\), .*the oldest so far 1\r?$' &&
+	    ! grep -aq 'draw skipped after failed copy\|read failed (frame mismatch)' "$report"; then
+		echo "mode $mode ($args) [$frames frames]: earlier frame's vertices used: OK"
+	else
+		echo "mode $mode ($args) [$frames frames]: earlier frame's vertices used: FAILED"
+		grep -a '^Skinning: .*read\|draw skipped' "$report" | head -3 | sed 's/^/  /'
+		ok=0
+	fi
+done <<< "92|place drawfirst|bar low|60
+24|skinmotion drawfirst|moved|60
+24|skinmotion drawfirst|moved-second-bone|61
+25|skinmotion drawfirst|moved|60
+25|skinmotion drawfirst|moved-second-bone|61
+26|skinmotion drawfirst|moved|60
+26|skinmotion drawfirst|moved-second-bone|61"
 
 run_case 65 '' 'bar low' '' 6
 run_case 65 'skinmotion' 'moved-second-bone' '' 14

@@ -569,6 +569,12 @@ struct Globals
 	UINT dx12_evict_idle_seconds;
 	UINT dx12_evict_budget_percent;
 	UINT dx12_defer_upload_hash;
+	// local change 2026-12-14 (v23.1): [Rendering] dx12_resources_ahead, 0 / 1 / 2,
+	// see dx12/ResourcesAhead.h
+	UINT dx12_resources_ahead = 1;
+	// local change 2026-12-14 (v23.2): [Rendering] dx12_resources_ahead_mb, 0 = 8% of the
+	// local video memory budget, see dx12/ResourcesAhead.h
+	UINT dx12_resources_ahead_mb = 0;
 	bool vk_dump_hashes;
 	bool vk_native_backend;
 	bool vk_buffers_first;
@@ -857,7 +863,7 @@ struct Globals
 		dx12_evict_idle(true),
 		dx12_evict_idle_seconds(10),
 		dx12_evict_budget_percent(75),
-		dx12_defer_upload_hash(1),
+		dx12_defer_upload_hash(2),	// local change 2026-11-20: this build's default, see IniHandler.cpp
 		vk_dump_hashes(false),
 		vk_native_backend(false),
 		vk_buffers_first(false),

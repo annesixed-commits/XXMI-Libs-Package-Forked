@@ -419,7 +419,7 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 		return false;
 	if (game && view && view->resource->foreign && view->resource->skin_va) {
 		UINT64 bytes;
-		ID3D12Resource *source = Dx12ScopeSkinSource(view->resource->skin_va, &bytes);
+		ID3D12Resource *source = Dx12ScopeSkinSource(view->resource->skin_va, &bytes, Dx12SkinRead::View);
 		if (!source)
 			return false;
 		auto desc = view->desc12.srv;
