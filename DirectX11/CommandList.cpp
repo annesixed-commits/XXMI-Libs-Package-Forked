@@ -36,6 +36,7 @@
 #include "dx12/DrawPath.h"
 #include "dx12/PipelineRegistry.h"
 #include "dx12/PresentPass.h"
+#include "dx12/ResourcesAhead.h"	// local change 2026-12-14 (v23.1)
 #include "dx12/ShimContext.h"
 #include "dx12/ShimDevice.h"
 #include "vk/VkScope.h"
@@ -49,6 +50,7 @@ CustomShaders customShaders;
 ResourceFilters resourceFilters;
 ExplicitCommandListSections explicitCommandListSections;
 CommandListVariables command_list_globals;
+uint64_t command_list_globals_version = 1;	// v23.3 T4: see CommandList.h
 std::vector<CommandListVariable*> persistent_variables;
 std::unordered_map<std::wstring, CommandListVariable*> persistent_variable_path_keys;
 std::map<std::wstring, float> unknown_variables;
@@ -554,9 +556,13 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	if (command_list->commands.empty())
 		return;
+	// local change 2026-12-13 (v23.0): hot(), not threshold: with our light
+	// spike log (spike_log_light = 1, on every day in the live d3dx.ini) no
+	// per-section time is taken (command_detail = detail && !light), so his
+	// compiled INI path may run; with threshold it never ran in the game.
 	if (command_list->program && command_list->program->can_run(*command_list, *state) &&
 			state->pass == CommandListPass::NORMAL && !G->analyse_frame &&
-			Profiling::mode == Profiling::Mode::NONE && !Profiling::Spike::threshold && !GpuWatch::enabled &&
+			Profiling::mode == Profiling::Mode::NONE && !Profiling::Spike::hot() && !GpuWatch::enabled &&
 			gLogVerbosity < LogVerbosity::DEBUG) {
 		state->recursion += recursive;
 		command_list->program->execute(state);
@@ -578,7 +584,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 	// list a game runs, and the call and the string it would name are then
 	// pure overhead on each command of the list:
 	const bool profile_commands = Profiling::mode == Profiling::Mode::TOP_COMMANDS;
-	const bool spike_commands = Profiling::Spike::threshold && dx12_shim;
+	// local change 2026-12-05 (v16.4): hot(), was threshold (the line is read for the name of a slow
+	// rename and, since his v2.0.0, for the GPU time by ini line: neither is measured with
+	// spike_log_light). v20: read once per list here, as his v2.2.0 does with threshold.
+	const bool spike_commands = Profiling::Spike::hot() && dx12_shim;
 
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
 		bool presentation_owned = false;
@@ -2270,52 +2279,83 @@ bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandLis
 
 	command_list = command_list->ResolveCommandList();
 
+	// local change 2026-11-21 (v11.7): one virtual call per command says
+	// which kind it is, in place of the dynamic_cast chain that tried the
+	// kinds in turn (see CommandChecksKind). Same results: each kind is what
+	// the matching cast accepted, and a null entry fails as it did.
 	for (auto &command : command_list->commands) {
 		CommandListCommand *cmd = command.get();
 
-		if (IfCommand *branch = dynamic_cast<IfCommand*>(cmd)) {
-			if (!if_only_checks_texture_overrides(branch, slots, depth))
+		if (!cmd)
+			return false;
+		switch (cmd->checks_kind()) {
+		case CommandChecksKind::IF:
+			if (!if_only_checks_texture_overrides(static_cast<IfCommand*>(cmd), slots, depth))
 				return false;
-		} else if (ShaderResourceBatch *batch = dynamic_cast<ShaderResourceBatch*>(cmd)) {
+			break;
+		case CommandChecksKind::SHADER_RESOURCE_BATCH:
 			// The optimiser folds an if/elif/else chain that drives
 			// one slot into a batch, so judge each by the chain it
 			// was folded from. A plain binding fails as it would
 			// outside a batch:
-			for (auto &op : batch->operations) {
-				auto folded = dynamic_cast<ConditionalSlotCopyOperation*>(op.get());
-				IfCommand *branch = folded ? dynamic_cast<IfCommand*>(folded->source_if.get()) : NULL;
+			for (auto &op : static_cast<ShaderResourceBatch*>(cmd)->operations) {
+				ConditionalSlotCopyOperation *folded = op && op->checks_kind() == CommandChecksKind::CONDITIONAL_SLOT_COPY
+					? static_cast<ConditionalSlotCopyOperation*>(op.get()) : NULL;
+				CommandListCommand *source = folded ? folded->source_if.get() : NULL;
+				IfCommand *branch = source && source->checks_kind() == CommandChecksKind::IF
+					? static_cast<IfCommand*>(source) : NULL;
 
 				if (!branch || !if_only_checks_texture_overrides(branch, slots, depth))
 					return false;
 			}
-		} else if (RunExplicitCommandList *run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
+			break;
+		case CommandChecksKind::RUN_EXPLICIT: {
+			RunExplicitCommandList *run = static_cast<RunExplicitCommandList*>(cmd);
 			if (!run->command_list_section
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->command_list, slots, depth + 1)
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->post_command_list, slots, depth + 1))
 				return false;
-		} else if (RunLinkedCommandList *linked = dynamic_cast<RunLinkedCommandList*>(cmd)) {
+			break;
+		}
+		case CommandChecksKind::RUN_LINKED: {
+			RunLinkedCommandList *linked = static_cast<RunLinkedCommandList*>(cmd);
 			if (!linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
 				return false;
-		} else if (CheckTextureOverrideCommand *check = dynamic_cast<CheckTextureOverrideCommand*>(cmd)) {
-			if (!note_checked_slot(check, slots))
+			break;
+		}
+		case CommandChecksKind::CHECK_TEXTURE_OVERRIDE:
+			if (!note_checked_slot(static_cast<CheckTextureOverrideCommand*>(cmd), slots))
 				return false;
-		} else if (CheckTextureOverrideBatch *batch = dynamic_cast<CheckTextureOverrideBatch*>(cmd)) {
-			for (auto &merged : batch->checks) {
+			break;
+		case CommandChecksKind::CHECK_TEXTURE_OVERRIDE_BATCH:
+			for (auto &merged : static_cast<CheckTextureOverrideBatch*>(cmd)->checks) {
 				if (!note_checked_slot(merged.command.get(), slots))
 					return false;
 			}
-		} else if (VariableAssignment *variable = dynamic_cast<VariableAssignment*>(cmd)) {
+			break;
+		case CommandChecksKind::VARIABLE_ASSIGNMENT: {
+			VariableAssignment *variable = static_cast<VariableAssignment*>(cmd);
 			if (!note_assignment(variable->var, -1, NULL, &variable->expression, 0, slots))
 				return false;
-		} else if (ParamOverride *param = dynamic_cast<ParamOverride*>(cmd)) {
+			break;
+		}
+		case CommandChecksKind::PARAM_OVERRIDE: {
+			ParamOverride *param = static_cast<ParamOverride*>(cmd);
 			if (!note_assignment(NULL, param->param_idx, param->param_component, &param->expression, 0, slots))
 				return false;
-		} else if (ConstantAssignmentBatch *constants = dynamic_cast<ConstantAssignmentBatch*>(cmd)) {
-			for (auto &constant : constants->assignments) {
+			break;
+		}
+		case CommandChecksKind::CONSTANT_ASSIGNMENT_BATCH:
+			for (auto &constant : static_cast<ConstantAssignmentBatch*>(cmd)->assignments) {
 				if (!note_assignment(constant.var, constant.param_idx, constant.param_component, NULL, constant.val, slots))
 					return false;
 			}
-		} else if (!dynamic_cast<CommandPlaceholder*>(cmd) && !dynamic_cast<FrameAnalysisDumpCommand*>(cmd)) {
+			break;
+		case CommandChecksKind::IGNORED:
+			break;
+		default:
+			// Anything else, a ConditionalSlotCopyOperation outside a
+			// batch included, as before
 			return false;
 		}
 	}
@@ -3408,6 +3448,16 @@ static void analyse_shim_custom_shaders()
 	}
 }
 
+// local change 2026-12-09 (h2): one log line for a Create*Shader of
+// substantiate that failed (on a real D3D11 device a DXIL file fails there),
+// with the section, the stage and the HRESULT. Nothing else changes: the
+// stage keeps the NULL shader it is left with and binds that.
+static void note_create_shader(HRESULT hr, const wstring &section, char type)
+{
+	if (FAILED(hr))
+		LogOverlay(LOG_WARNING, "[%S] could not create its %cs: 0x%08x\n", section.c_str(), type, (unsigned)hr);
+}
+
 void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 {
 	if (substantiated) {
@@ -3422,8 +3472,10 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 	auto create = [&](size_t stage, auto method, ID3DBlob *&bytecode, auto **shader) {
 		note_buffer_srv_slots(bytecode, buffer_srv_slots[stage]);
 		auto start = shim ? 0 : ShaderStats::now();
+		const HRESULT hr =	// local change 2026-12-09 (h2): for note_create_shader
 		(mOrigDevice1->*method)(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, shader);
 		ShaderStats::driver.elapsed(start);
+		note_create_shader(hr, command_list.ini_section, "vhdgpc"[stage]);	// local change 2026-12-09 (h2): vs, hs, ds, gs, ps, cs as the calls below
 		CleanupShaderMaps(*shader);
 		bytecode->Release();
 		bytecode = nullptr;
@@ -6709,6 +6761,19 @@ static void group_parenthesis(CommandListSyntaxTree* tree)
 
 #pragma region OperatorTokenization
 
+// local change 2026-11-20 (v10.2): see CommandListOperator::op_kind. Each of
+// these patterns belongs to exactly one DEFINE_OPERATOR below.
+static CommandListOperator::OperatorKind operator_kind_of(const wchar_t *pattern)
+{
+	if (!wcscmp(pattern, L"&&"))
+		return CommandListOperator::OperatorKind::AND;
+	if (!wcscmp(pattern, L"||"))
+		return CommandListOperator::OperatorKind::OR;
+	if (!wcscmp(pattern, L"random"))
+		return CommandListOperator::OperatorKind::RANDOM;
+	return CommandListOperator::OperatorKind::OTHER;
+}
+
 // Expression operator definitions:
 #define DEFINE_OPERATOR(name, operator_pattern, fn) \
 class name##T : public CommandListOperator { \
@@ -6718,7 +6783,7 @@ public: \
 			CommandListOperatorToken &t, \
 			std::shared_ptr<CommandListToken> rhs \
 		) : CommandListOperator(lhs, t, rhs) \
-	{} \
+	{ op_kind = operator_kind_of(L##operator_pattern); } \
 	static const wchar_t* pattern() { return L##operator_pattern; } \
 	float evaluate(float lhs, float rhs) override { return (float)(fn); } \
 }; \
@@ -6762,7 +6827,7 @@ DEFINE_OPERATOR(random_operator,        "random",    random(rhs));
 
 static bool is_deterministic_operator(const CommandListOperator *op)
 {
-	return op->rhs && !dynamic_cast<const random_operatorT*>(op);
+	return op->rhs && op->op_kind != CommandListOperator::OperatorKind::RANDOM;	// local change 2026-11-20 (v10.2)
 }
 
 // Whether the value depends on nothing but IniParams and global variables, see
@@ -6771,12 +6836,16 @@ static bool is_deterministic_operator(const CommandListOperator *op)
 // lets in what the draw call was made with as well.
 static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw)
 {
-	if (CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable)) {
+	// local change 2026-11-20 (v10.2): to_operator() and as_operand in place
+	// of dynamic_cast (same answers; a null one was neither before either)
+	if (!evaluatable)
+		return false;
+	if (CommandListOperator *op = evaluatable->to_operator()) {
 		if (!is_deterministic_operator(op))
 			return false;
 		return (!op->lhs || expression_is_stateless(op->lhs.get(), of_draw)) && expression_is_stateless(op->rhs.get(), of_draw);
 	}
-	if (CommandListOperand *operand = dynamic_cast<CommandListOperand*>(evaluatable)) {
+	if (CommandListOperand *operand = evaluatable->as_operand) {
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::INI_PARAM:
@@ -6905,18 +6974,20 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 		}
 	}
 
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable);
+	// local change 2026-11-20 (v10.2): to_operator() and op_kind in place of
+	// dynamic_cast, the hot spot of this analysis after an area loads
+	CommandListOperator *op = evaluatable->to_operator();
 	if (!op || !is_deterministic_operator(op))
 		return false;
 
 	rhs_known = known_on_game_draw(op->rhs.get(), &rhs_value);
 	lhs_known = op->lhs && known_on_game_draw(op->lhs.get(), &lhs_value);
 
-	if (dynamic_cast<and_operatorT*>(op) && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
+	if (op->op_kind == CommandListOperator::OperatorKind::AND && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
 		*value = 0;
 		return true;
 	}
-	if (dynamic_cast<or_operatorT*>(op) && ((lhs_known && lhs_value) || (rhs_known && rhs_value))) {
+	if (op->op_kind == CommandListOperator::OperatorKind::OR && ((lhs_known && lhs_value) || (rhs_known && rhs_value))) {
 		*value = 1;
 		return true;
 	}
@@ -6932,10 +7003,11 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 // || is known, as that side cannot be the one that decides.
 static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable)
 {
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
+	// local change 2026-11-20 (v10.2): to_operator() and op_kind in place of dynamic_cast
+	CommandListOperator *op = evaluatable ? evaluatable->to_operator() : NULL;
 	float known;
 
-	if (!dynamic_cast<and_operatorT*>(op) && !dynamic_cast<or_operatorT*>(op))
+	if (!op || (op->op_kind != CommandListOperator::OperatorKind::AND && op->op_kind != CommandListOperator::OperatorKind::OR))
 		return evaluatable;
 	if (known_on_game_draw(op->lhs.get(), &known))
 		return undecided_on_game_draw(op->rhs);
@@ -7428,6 +7500,19 @@ static size_t compile_node(CommandListEvaluatable *node, std::vector<ExpressionS
 	return 1;
 }
 
+// v23.4: the importer tests draw type against pairs of constants. Both
+// operands on each side must be plain reads. Leave calls, === and other
+// operators to the interpreter. The postfix program is right side first.
+static bool is_paired_equality(const std::vector<ExpressionStep> &steps)
+{
+	using Kind = ExpressionStep::Kind;
+	return steps.size() == 7 &&
+		steps[6].fast_op == FAST_OP_OR && steps[5].fast_op == FAST_OP_EQUAL && steps[2].fast_op == FAST_OP_EQUAL &&
+		steps[0].kind == Kind::VALUE && steps[3].kind == Kind::VALUE &&
+		steps[1].kind == Kind::VARIABLE && steps[4].kind == Kind::VARIABLE &&
+		steps[1].variable == steps[4].variable;
+}
+
 void CommandListExpression::compile()
 {
 	steps.clear();
@@ -7438,6 +7523,8 @@ void CommandListExpression::compile()
 		return;
 	if (compile_node(evaluatable.get(), &steps) > MAX_EXPRESSION_STACK)
 		steps.clear();
+	else if (is_paired_equality(steps))
+		steps.back().paired_equality = true;
 	steps.shrink_to_fit();
 }
 
@@ -7459,6 +7546,14 @@ float CommandListExpression::evaluate(CommandListState *state, HackerDevice *dev
 	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY) {
 		if (const float *right = expression_operand(steps[0]))
 			return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), *right);
+	}
+
+	if (steps.size() == 7 && steps[6].paired_equality) {
+		// Read the variable now. A previous command can change it between draws.
+		const float current = *steps[1].variable;
+		const bool right = current == steps[0].value;
+		const bool left = current == steps[3].value;
+		return left || right;
 	}
 
 	size_t top = 0;
@@ -8709,6 +8804,24 @@ ResourceHandleInfo* CustomResource::GetHandleInfo()
 void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags)
 {
+	// local change 2026-12-14 (v23.1): the first real use of a texture that
+	// SubstantiateAhead made. One that asks for bind or misc flags beyond
+	// SHADER_RESOURCE is dropped and made as it would have been without the
+	// texture ahead (below); any other keeps the texture, and the file is
+	// recorded as used now (RecordResourceFileUse skipped it while it was made).
+	if (made_ahead && !ResourcesAheadSpeculative) {
+		made_ahead = false;
+		if (resource && ((bind_flags & ~D3D11_BIND_SHADER_RESOURCE) || misc_flags)) {
+			ResetRuntimeState();
+			this->bind_flags = parsed_bind_flags;
+			this->misc_flags = parsed_misc_flags;
+			ResourcesAheadNoteRemade();
+		} else {
+			ResourcesAheadNoteUsed();
+			NoteResourceFileUsed(filename);
+		}
+	}
+
 	// We only allow a custom resource to be substantiated once. Otherwise
 	// we could end up reloading it again if it is later set to null. Also
 	// prevents us from endlessly retrying to load a custom resource from a
@@ -8727,7 +8840,11 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		return;
 
 	InterlockedIncrement((volatile LONG*)&Profiling::resources_created);
-	Profiling::Spike::Scope spike(Profiling::Spike::MOD_RESOURCE_ON_USE, filename.empty() ? name.c_str() : filename.c_str());
+	// local change 2026-12-14 (v23.1): a texture made ahead is its own
+	// category, so that the on-use number counts only the stalls of a first use
+	Profiling::Spike::Scope spike(ResourcesAheadSpeculative ? Profiling::Spike::MOD_RESOURCE_AHEAD : Profiling::Spike::MOD_RESOURCE_ON_USE,
+			filename.empty() ? name.c_str() : filename.c_str());
+	const INT64 on_use_began = ResourcesAheadClock();
 
 	// Add any extra bind flags necessary for the current assignment. This
 	// covers many (but not all) of the cases 3DMigoto cannot deduce
@@ -8770,6 +8887,9 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 			is_null = false;
 			if (buffer)
 				OverrideOutOfBandInfo(&format, &stride);
+			// local change 2026-12-14 (v23.1): a first use that still made a texture from a file
+			else if (!filename.empty() && !ResourcesAheadSpeculative)
+				ResourcesAheadNoteOnUse(ResourcesAheadClock() - on_use_began);
 		}
 		return;
 	}
@@ -8789,6 +8909,34 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 	}
 	if (resource)
 		TrackResourceAllocation(resource, ResourceOrigin::Generated);
+}
+
+// local change 2026-12-14 (v23.1): see dx12/ResourcesAhead.h. Substantiate as the
+// first draw that binds the texture would make it (SHADER_RESOURCE), marked
+// speculative for its length (own spike category, no "used" in the file history).
+bool CustomResource::SubstantiateAhead(ID3D11Device *mOrigDevice1)
+{
+	if (substantiated || resource || view)
+		return false;
+
+	const bool was_null = is_null;
+	parsed_bind_flags = bind_flags;
+	parsed_misc_flags = misc_flags;
+	ResourcesAheadSpeculative = true;
+	Substantiate(mOrigDevice1, D3D11_BIND_SHADER_RESOURCE, (D3D11_RESOURCE_MISC_FLAG)0);
+	ResourcesAheadSpeculative = false;
+	if (resource) {
+		made_ahead = true;
+		return true;
+	}
+
+	// Substantiate leaves "substantiated" set after a failure; first use
+	// must try again as if nothing had happened
+	ResetRuntimeState();
+	bind_flags = parsed_bind_flags;
+	misc_flags = parsed_misc_flags;
+	is_null = was_null;
+	return false;
 }
 
 D3D11_BUFFER_DESC CustomResource::BufferDesc(UINT size)
@@ -9050,6 +9198,7 @@ void CustomResource::ResetRuntimeState()
 
 	is_null = false;
 	substantiated = false;
+	made_ahead = false;	// local change 2026-12-14 (v23.1)
 
 	copies_this_frame = 0;
 	frame_no = 0;
@@ -9425,6 +9574,18 @@ void CustomResource::expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOr
 		return;
 
 	ReleaseSharedFileResources(device);
+
+	// local change 2026-12-14 (v23.1): a texture made ahead that meets another
+	// device before its first use is dropped, not carried over: the first use
+	// (Substantiate, next) makes it for that device with the flags it asks
+	// for and records the file as used. Counted with the "made again".
+	if (made_ahead) {
+		ResetRuntimeState();
+		bind_flags = parsed_bind_flags;
+		misc_flags = parsed_misc_flags;
+		ResourcesAheadNoteRemade();
+		return;
+	}
 
 	// Attempt to transfer resource to new device by staging to the CPU and
 	// back. Rather slow, but ensures the contents are up to date.
@@ -16133,7 +16294,10 @@ bool ResourceCopyOperation::optimise(HackerDevice *)
 
 static bool live_resource(const CustomResource &source, CommandListState *state)
 {
-	return source.substantiated && source.device == state->mOrigDevice1 && !source.is_null && source.resource;
+	// local change 2026-12-14 (v23.1): a texture made ahead is not live until
+	// its first real use has gone through Substantiate (which decides whether
+	// it stays and records the file as used)
+	return source.substantiated && !source.made_ahead && source.device == state->mOrigDevice1 && !source.is_null && source.resource;
 }
 
 static ID3D11View *borrow_reference_view(const ResourceCopyOperation &op, const CustomResource &source, CommandListState *state)

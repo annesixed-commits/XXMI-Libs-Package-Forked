@@ -2482,7 +2482,8 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 		return native ? create_native_device(physical_device, request, allocator, device, features, &robust, &null_descriptor, &fault, &checkpoints, &bindings)
 			: create_device(physical_device, request, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
 	};
-	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::threshold)
+	// local change (v17): hot(), not threshold (no GPU timing with spike_log_light)
+	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::hot())
 		calibrated = calibrated_extension(physical_device, info, &add_calibrated);
 	if (add_calibrated) {
 		if (info->enabledExtensionCount)

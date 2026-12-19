@@ -10,6 +10,12 @@ class Dx12GraphicsCommandList;
 // textures they read are written next to it under the names D3D11 frame
 // analysis gives them.
 //
+// Local change 2026-12-08 (h1): under each draw, log.txt also has the FNV-1a
+// 64 of its root signature and where that has each b register of space 0 the
+// VS and the PS declare, and each shader's bytes as the game gave them are
+// written once a capture to <hash>-<stage>.dxil (.dxbc if not DXIL) next to
+// it, where they were kept: with hunting on or dx12_keep_shader_bytecode.
+//
 // A draw is seen when the game records it, which is before anything of it has
 // been executed: there is nothing in its render targets to write yet, and the
 // state its textures are in is only known for what has been executed. So the

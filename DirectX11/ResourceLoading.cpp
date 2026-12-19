@@ -30,6 +30,7 @@
 #include "profiling.h"
 #include <DirectXTex.h>
 #include "dx12/ShimDevice.h"
+#include "dx12/ResourcesAhead.h"	// local change 2026-12-14 (v23.1)
 #include "vk/VkDrawPath.h"
 
 #pragma region FileContents
@@ -1071,6 +1072,10 @@ static bool RecordResourceFileUse(const std::wstring &path)
 {
 	if (!G->prefetch_resource_files && (cache_mb != -1 || dx12_shim))
 		return false;
+	// local change 2026-12-14 (v23.1): a texture made ahead of its use is not
+	// a use; NoteResourceFileUsed records it at the first real one
+	if (ResourcesAheadSpeculative)
+		return false;
 
 	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_FILE_RECORD, path.c_str());
 	std::wstring plain = strip_long_path_prefix(path);
@@ -1081,6 +1086,12 @@ static bool RecordResourceFileUse(const std::wstring &path)
 	if (!logged && G->prefetch_resource_files && file_log != INVALID_HANDLE_VALUE)
 		logged = AppendToFileLog(entry->first, 0);
 	return !first_use;
+}
+
+// local change 2026-12-14 (v23.1): the first real use of a texture that was made ahead
+void NoteResourceFileUsed(const std::wstring &path)
+{
+	RecordResourceFileUse(path);
 }
 
 static uint64_t ReadFileIntoCache(const wchar_t *path, std::vector<uint8_t> &scratch)
@@ -1207,6 +1218,9 @@ void StartResourceFilePrefetch(const std::wstring &directory, bool warm_opens)
 	if (!started) {
 		started = true;
 		plan->history = LoadResourceFileLog();
+		// local change 2026-12-14 (v23.1): our own copy, see dx12/ResourcesAhead.h
+		for (const auto &entry : plan->history)
+			ResourcesAheadHistoryAdd(entry.first.c_str());
 		OpenResourceFileLog(plan->history);
 		for (const auto &[path, age] : plan->history)
 			seen.insert(full_path_name(path));

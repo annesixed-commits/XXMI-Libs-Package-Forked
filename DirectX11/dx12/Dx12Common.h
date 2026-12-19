@@ -166,6 +166,56 @@ const UINT DX12_HOT_TEXTURE_LIMIT = 16;
 
 void Dx12FramePresented();
 
+// local change 2026-12-05 (v16.5, not upstream; a test tool of
+// D:\DX12 WIP\TRICKS-PLAN.md): TRICKS, AND ONE OF THEM ON TRIAL. Small things
+// that may or may not make a game smoother, each off unless d3dx.ini names
+// it. [Rendering] dx12_trick = names: on for good. dx12_trial = one name: that
+// trick is switched on and off in turns of dx12_trial_seconds while the game
+// runs (it starts off), and the report says at each of its 5 second lines
+// which turn it is ("Tricks (v16.5)": ON, off, or failed), so that the frame
+// times of the two turns can be compared within one session (the "Frame
+// times (v16.3)" line; v16.5-facts\trial.py). The switching is done at a
+// present, on its thread; both tricks are about that thread, the game's
+// render thread:
+//  mmcss  it joins a task of the Multimedia Class Scheduler (avrt.dll, loaded
+//         when first wanted), which puts it above the normal priorities, and
+//         leaves the task when the trick goes off. The task: dx12_mmcss_task,
+//         "Games" unless set. On the PC this was written on "Games" cannot be
+//         joined (error 1550: its registry "Clock Rate" is 0xFFFFFFFF, a
+//         tweak, and the scheduler does not take the task); every other task
+//         can. Not for a thread that is at HIGHEST or above already.
+//  boost  its priority goes to THREAD_PRIORITY_ABOVE_NORMAL, one step above
+//         the game's other threads, and back to what it was when the trick
+//         goes off. Not for a thread that is there or above already.
+// Never both at once: boost stays off while mmcss is wanted (named for good, or
+// the ON turn of its trial) or is still on. So with boost named for good and
+// mmcss on trial, the off turns have boost from their second present: the
+// trial sets mmcss against boost (v18.1, 2026-12-06; before it boost stayed
+// off for the whole trial, and an mmcss that failed kept it off too). A trick
+// that could not be switched on is "failed" until the config is read again (a
+// trial of it has no turns then); the report's line says what each switch
+// did. A trial has no turns either if its trick is named in dx12_trick as
+// well, or is boost while mmcss is named: the line then names no trial and
+// says why. The turn in the line is what is in effect (ON = the trial's
+// trick is on), and a switch is counted where that trick was really switched.
+// A trick stays with the thread it was switched on for: if another thread
+// presents for 600 presents in a row, it is given up (failed). boost is put
+// back from any thread, at once; an mmcss thread can only leave its task
+// itself, so asked by another thread (the 600 presents, a config reload, a
+// turn's end) it stays in it, and stays listed as on, until it presents
+// again and leaves. When the config is read again everything that is on
+// goes off first, in that way. Once a trick has been switched the line stays
+// for the rest of the run (its notes are the record).
+// (Tried 2026-12-05 and taken out again: "background",
+// ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK). Windows
+// hands that mode out in Developer Mode only: the call returned 0x887a002d,
+// DXGI_ERROR_SDK_COMPONENT_MISSING.)
+// For IniHandler, at each config load:
+void Dx12SetTricks(const wchar_t *on, const wchar_t *trial, int trial_seconds, const wchar_t *mmcss_task);
+// For Dx12ReportAllocations, at each of its 5 second lines: the line, if a
+// trick is wanted, on, on trial, or was switched before
+void Dx12TricksReport(LONG64 presents);
+
 bool Dx12HasAvx2();
 
 // crc32c_hw for memory that may be an upload heap. Those are write combined,

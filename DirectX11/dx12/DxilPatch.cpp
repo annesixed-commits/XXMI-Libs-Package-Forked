@@ -4,7 +4,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -541,11 +545,73 @@ static bool group_matches_stage(const ShaderRegexGroup *group, const Dx12ShaderI
 	});
 }
 
+// Local diagnostic (2026-11-19, widened 2026-11-20, not upstream): while a
+// folder named dxil-dump exists next to this DLL, the disassembly of every
+// shader that goes through DxilPatchShader (a DXIL ShaderRegex group picked it
+// by stage and dx12_match_* or, since v18.0, its material atlas: see
+// pick_candidates) is written there once as <stage>-<hash>.txt, to
+// write DxilPatterns from (2026-11-19: ZZZ's close-camera dither cutout, then
+// only pixel shaders that discard; 2026-11-20: the HUD text shaders for the
+// UID, so any stage). Nothing is written without the folder.
+// The dxil-dump folder if it is there (looked for once), else NULL. Its own
+// function since v12.3: with the folder there the cache files are not read,
+// so that every shader is disassembled and written (v23.0: his cache files,
+// DxilPatchCache, neither read nor written, see DxilGameShader).
+static const wchar_t* dump_dir()
+{
+	static int enabled = -1;	// -1 not checked yet, 0 no folder, 1 dump
+	static wchar_t dir[MAX_PATH];
+	static std::mutex dump_mutex;
+	HMODULE module = NULL;
+
+	std::lock_guard<std::mutex> guard(dump_mutex);
+	if (enabled < 0) {
+		enabled = 0;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				(LPCWSTR)&dump_dir, &module) && GetModuleFileNameW(module, dir, MAX_PATH)) {
+			wchar_t *slash = wcsrchr(dir, L'\\');
+			// v12.2: only where the folder's name fits (wcscpy_s ends the
+			// process when it does not), else no dumps
+			if (slash && MAX_PATH - (slash + 1 - dir) > (ptrdiff_t)wcslen(L"dxil-dump\\")) {
+				wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - dir), L"dxil-dump\\");
+				DWORD attributes = GetFileAttributesW(dir);
+				if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+					enabled = 1;
+			}
+		}
+	}
+	return enabled ? dir : NULL;
+}
+
+static void dump_shader(const Dx12ShaderInfo *shader, const std::string &text)
+{
+	const wchar_t *dir = dump_dir();
+	wchar_t path[MAX_PATH];
+	FILE *f = NULL;
+
+	if (!dir)
+		return;
+	_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls%hs-%016llx.txt", dir, dx12_stage_names[shader->stage],
+		(unsigned long long)shader->hash);
+	if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+		return;
+	if (_wfopen_s(&f, path, L"wb") == 0 && f) {
+		fwrite(text.data(), 1, text.size(), f);
+		fclose(f);
+	}
+}
+
+struct PatchJob;
+
 struct CacheEntry {
 	std::once_flag ready;
 	std::atomic<bool> complete{};
 	std::optional<ShaderCache::File> loaded_from;
 	std::unique_ptr<CacheEntry> retry;
+	// local change 2026-12-13 (v23.0): v13.3's, set while the loader's thread has it and DxilTakeFinished has not taken it, see PatchJobs
+	std::shared_ptr<PatchJob> job;
+	// local change 2026-12-13 (v23.0): job != NULL, readable without cache_mutex, for on_patch_thread's quick way out
+	std::atomic<bool> pending{};
 	DxilPatchOutcome outcome = DxilPatchOutcome::NO_MATCH;
 	Dx12ShaderInfo shader = {};
 	UINT64 added_srv[2] = {};
@@ -557,6 +623,201 @@ struct CacheEntry {
 // configuration before a reload until DxilForgetOldPatches
 static std::map<std::tuple<UINT64, uint32_t, int>, CacheEntry> cache;
 static std::mutex cache_mutex;
+
+// local change 2026-12-13 (v23.0): our own DXIL patch cache files of v12.3 to
+// v22.0 (<hash>-<stage>_dxil.dat in cache_directory, with their header,
+// load_cached and save_cached) are gone. His v3.2.0 keeps the same results
+// across runs (DxilPatchCache, cache_directory\Shaders\v2\Patched\DX12, read
+// and written in DxilGameShader below): one cache, his, instead of two.
+// See DXIL_PATCH_REVISION in DxilPatch.h for what his key is to survive a
+// build of ours.
+//
+// local change 2026-12-13 (v23.0): v13.3's (2026-11-23), rebuilt on his
+// DxilGameShader: a game shader whose patch is not worked out yet and has no cache
+// file is worked out on a thread of the loader's, not on the thread that
+// asked (the game's render thread, at the present after the game made the
+// shader or at its first draw). Why: that work is DXC disassembling the
+// shader, the patterns going over the text and, for a match, DXC assembling
+// and validating it: 3-39 ms a shader on ZZZ with two small mods (SAMPLE 14:
+// 16 of the 35 frames over 25 ms of a fight). His v3.2.0 prepares the shaders
+// of a new pipeline on a worker (PipelineRegistry.cpp, prepare_worker), but
+// a shader that worker has not finished is worked out on, or waited for by,
+// the render thread (his std::call_once in DxilGameShader), and his queue
+// takes no more pipelines past shader_precompile_limit.
+// Until its result is taken the shader counts as one no group changed:
+// DxilGameShader gives NULL and links nothing, so the game's shader draws as
+// the game made it, for the few frames the work takes.
+// Dx12DrawPathFrameEnded (link_shader_regex) takes the finished ones at each
+// frame end with DxilTakeFinished, which is where they become what
+// DxilGameShader says, and has the filters of the pipelines with such a
+// shader worked out again.
+// The thread runs DxilGameShader with DxilPatchUse::Prepare, as his worker
+// does, with ShaderRegexConfigRead held, which a reload of the configuration
+// waits for: the work is his std::call_once of the entry, so a shader is
+// worked out once, by whichever of his worker, this thread or a draw gets to
+// it first, and written to his cache file once. A job keeps no pointer to a
+// group or an entry, only the entry's key.
+// Not sent to the thread: a shader no group is tried on, one whose cache
+// file is there (read at once by the asking thread, as his files are,
+// so the picture is the patched one from the first frame), his retries
+// (DxilRetryCachedShader), and his worker's own Prepare.
+// [Rendering] dx12_shader_regex_background = 0 has it all on the asking thread
+// again (the harness's setup.sh sets that: its runs are a few hundred frames
+// and want the patched picture from the first one).
+struct PatchJob {
+	std::tuple<UINT64, uint32_t, int> key;
+	const Dx12ShaderInfo *shader = NULL;
+	LONG64 queued = 0;
+	// Set by the thread when the configuration was still the job's
+	bool worked = false;
+};
+
+struct PatchJobs {
+	std::mutex lock;
+	std::condition_variable wake;
+	std::deque<std::shared_ptr<PatchJob>> queue;
+	std::vector<std::shared_ptr<PatchJob>> finished;
+	bool thread_started = false, thread_failed = false;
+	// Those queued or being worked out
+	UINT waiting = 0;
+};
+
+// As dx12_shader_regex_background says, with cache_mutex held
+static bool background = true;
+
+// local change 2026-12-13 (v23.0): for DxilReportPatches, with cache_mutex
+// held. Sent to the loader's thread, taken from it at a present (and the time
+// from being sent to being taken), read at once as a cache file was there.
+static struct {
+	UINT queued, taken, from_file, reported;
+	LONG64 late_ticks, late_worst;
+} patch_stats;
+
+static PatchJobs& patch_jobs()
+{
+	// Never freed: the thread may still be running when the statics of the
+	// DLL are destroyed at exit (as shader_regex_jobs in ShaderRegex.cpp)
+	static PatchJobs *jobs = new PatchJobs();
+	return *jobs;
+}
+
+// The groups a shader is given to: those of its stage whose dx12_match_* it
+// fits, or whose legacy material atlas it fits (upstream v2.1.0 afa2d83b,
+// DxilAtlas.cpp). v23.0: a copy of the loop at the top of his std::call_once
+// in DxilGameShader, for on_patch_thread to know whether there is anything
+// to work out and which cache file would hold it: carry his changes to that
+// loop into this one at every rebase.
+static void pick_candidates(const Dx12ShaderInfo *shader, std::vector<const ShaderRegexGroup*> *candidates)
+{
+	for (const auto &item : shader_regex_groups) {
+		const ShaderRegexGroup *group = &item.second;
+		if (!group->dxil() || !group_matches_stage(group, shader))
+			continue;
+		if (group->dxil_atlas ? !DxilAtlasMatches(*group->dxil_atlas, *shader)
+		    : group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty())
+			continue;
+		candidates->push_back(group);
+	}
+}
+
+static DWORD WINAPI patch_thread(void*)
+{
+	PatchJobs &jobs = patch_jobs();
+
+	// A step below the game's threads, as the threads that hash uploads
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	for (;;) {
+		std::shared_ptr<PatchJob> job;
+		{
+			std::unique_lock<std::mutex> guard(jobs.lock);
+			jobs.wake.wait(guard, [&] { return !jobs.queue.empty(); });
+			job = jobs.queue.front();
+			jobs.queue.pop_front();
+		}
+		{
+			// v23.0: as his prepare_worker. The entry of a configuration
+			// that was read again since is left alone: it is not asked for
+			// any more, and DxilForgetOldPatches may free it.
+			ShaderRegexConfigRead config;
+
+			if (std::get<1>(job->key) == shader_regex_hash && std::get<2>(job->key) == G->IniParamsReg) {
+				DxilGameShader(job->shader, DxilPatchUse::Prepare);
+				job->worked = true;
+			}
+		}
+		std::lock_guard<std::mutex> guard(jobs.lock);
+		jobs.finished.push_back(job);
+		jobs.waiting--;
+	}
+}
+
+// With cache_mutex held. False if there is no thread to give it to.
+static bool queue_job(CacheEntry *entry, const std::tuple<UINT64, uint32_t, int> &key, const Dx12ShaderInfo *shader)
+{
+	PatchJobs &jobs = patch_jobs();
+	std::shared_ptr<PatchJob> job = std::make_shared<PatchJob>();
+	LARGE_INTEGER now;
+
+	QueryPerformanceCounter(&now);
+	job->key = key;
+	job->shader = shader;
+	job->queued = now.QuadPart;
+
+	std::lock_guard<std::mutex> guard(jobs.lock);
+	if (!jobs.thread_started && !jobs.thread_failed) {
+		HANDLE thread = CreateThread(NULL, 0, patch_thread, NULL, 0, NULL);
+
+		if (thread) {
+			CloseHandle(thread);
+			jobs.thread_started = true;
+		} else {
+			jobs.thread_failed = true;
+		}
+	}
+	if (!jobs.thread_started)
+		return false;
+	jobs.queue.push_back(job);
+	jobs.waiting++;
+	entry->job = job;
+	entry->pending.store(true, std::memory_order_release);
+	patch_stats.queued++;
+	jobs.wake.notify_one();
+	return true;
+}
+
+// local change 2026-12-13 (v23.0): whether DxilGameShader is to answer for
+// the shader as for one no group changed, as its entry is on the loader's
+// thread (or was just sent there) and DxilTakeFinished has not taken it yet.
+// Not for his retries or his Prepare, see DxilGameShader.
+static bool on_patch_thread(CacheEntry *entry, const Dx12ShaderInfo *shader)
+{
+	std::vector<const ShaderRegexGroup*> candidates;
+
+	// Per draw for every shader once it is worked out: no lock then. pending
+	// is set under cache_mutex before the thread can mark the entry complete,
+	// and cleared only when DxilTakeFinished has taken it.
+	if (!entry->pending.load(std::memory_order_acquire) && entry->complete.load(std::memory_order_acquire))
+		return false;
+	std::lock_guard<std::mutex> guard(cache_mutex);
+	if (entry->job)
+		return true;
+	if (!background || entry->complete.load(std::memory_order_relaxed) || !shader->bytecode || !shader->size)
+		return false;
+	pick_candidates(shader, &candidates);
+	if (candidates.empty())
+		return false;
+	// A cache file is read at once (the same key as his in DxilGameShader).
+	// With the dxil-dump folder there it is not read, see dump_dir.
+	if (!dump_dir()) {
+		DxilPatchCache disk(*shader, candidates);
+
+		if (disk.file && GetFileAttributesW(disk.file->filename().c_str()) != INVALID_FILE_ATTRIBUTES) {
+			patch_stats.from_file++;
+			return false;
+		}
+	}
+	return queue_job(entry, { shader->hash, shader_regex_hash, G->IniParamsReg }, shader);
+}
 
 } // namespace
 
@@ -587,6 +848,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 		return DxilPatchOutcome::FAILED;
 	}
 	original.erase(std::remove(original.begin(), original.end(), '\r'), original.end());
+	dump_shader(shader, original);
 	text = original;
 
 	std::string declaration_failure, pattern_failure;
@@ -718,6 +980,93 @@ static DxilPatchOutcome inspect_patch(DxilPatched *patched, std::string *why)
 	return DxilPatchOutcome::PATCHED;
 }
 
+// local change 2026-11-23 (v12.3, v13.3; v23.0: what is left with his cache):
+// a line in dx12_report.txt, at most every 5 seconds, when game shaders went
+// to the loader's thread or were read at once from a cache file since the
+// last one. Counts are since the start. Not while the loader's thread still
+// has some in work, unless that has been so for 5 seconds: a run of new
+// shaders gets one line with all of them. His cache hits and patch times are
+// in [Logging] shader_cache_stats.
+void DxilReportPatches()
+{
+	static ULONGLONG last, noticed;
+	LARGE_INTEGER frequency;
+	ULONGLONG now;
+	UINT waiting;
+
+	std::lock_guard<std::mutex> guard(cache_mutex);
+	if (patch_stats.queued + patch_stats.from_file == patch_stats.reported) {
+		noticed = 0;
+		return;
+	}
+	now = GetTickCount64();
+	if (now - last < 5000)
+		return;
+	{
+		PatchJobs &jobs = patch_jobs();
+		std::lock_guard<std::mutex> jobs_guard(jobs.lock);
+		waiting = jobs.waiting;
+	}
+	if (!noticed)
+		noticed = now;
+	if (waiting && now - noticed < 5000)
+		return;
+	last = now;
+	noticed = 0;
+	patch_stats.reported = patch_stats.queued + patch_stats.from_file;
+	QueryPerformanceFrequency(&frequency);
+	Dx12ReportNote("DXIL patches (v23.0): since the start %u game shaders went to the loader's own thread (%u taken at a"
+		" present, from first seen to taken %.1f ms on average, the longest %.1f ms; %u in work now), %u read at once"
+		" from their cache files\n",
+		patch_stats.queued, patch_stats.taken,
+		patch_stats.taken ? patch_stats.late_ticks * 1000.0 / frequency.QuadPart / patch_stats.taken : 0.0,
+		patch_stats.late_worst * 1000.0 / frequency.QuadPart, waiting, patch_stats.from_file);
+}
+
+void DxilSetBackground(bool on)
+{
+	std::lock_guard<std::mutex> guard(cache_mutex);
+	background = on;
+}
+
+void DxilTakeFinished(std::vector<const Dx12ShaderInfo*> *shaders)
+{
+	PatchJobs &jobs = patch_jobs();
+	std::vector<std::shared_ptr<PatchJob>> finished;
+	LARGE_INTEGER now;
+
+	{
+		std::lock_guard<std::mutex> guard(jobs.lock);
+		finished.swap(jobs.finished);
+	}
+	if (finished.empty())
+		return;
+	QueryPerformanceCounter(&now);
+
+	std::lock_guard<std::mutex> guard(cache_mutex);
+	for (const std::shared_ptr<PatchJob> &job : finished) {
+		auto found = cache.find(job->key);
+		LONG64 late = now.QuadPart - job->queued;
+
+		// Of a configuration that is gone: its entry went with it, or the
+		// thread left it alone. What asks again gets a new job.
+		if (found == cache.end() || found->second.job != job)
+			continue;
+		CacheEntry *entry = &found->second;
+		entry->job.reset();
+		entry->pending.store(false, std::memory_order_release);
+		if (!job->worked)
+			continue;
+		// v23.0: the thread's std::call_once has returned, so the entry is
+		// worked out, also where his worker ran it and has not marked it yet
+		entry->complete.store(true, std::memory_order_relaxed);
+		patch_stats.taken++;
+		patch_stats.late_ticks += late;
+		patch_stats.late_worst = (std::max)(patch_stats.late_worst, late);
+		shaders->push_back(job->shader);
+	}
+}
+
 void DxilForgetOldPatches()
 {
 	std::lock_guard<std::mutex> guard(cache_mutex);
@@ -764,6 +1113,15 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse 
 		retry = bool(first.retry);
 		entry = retry ? first.retry.get() : &first;
 	}
+	// local change 2026-12-13 (v23.0): v13.3's loader thread, see PatchJobs: a shader
+	// it has, or is to have, is one no group changed until DxilTakeFinished takes it
+	if (use != DxilPatchUse::Prepare && !retry && on_patch_thread(entry, shader)) {
+		static const UINT64 none[2] = {};
+
+		if (added_srv)
+			*added_srv = none;
+		return NULL;
+	}
 	bool reused = true;
 	const auto start = entry->complete.load(std::memory_order_relaxed) ? 0 : ShaderStats::now();
 	std::call_once(entry->ready, [&] {
@@ -786,6 +1144,9 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse 
 		DxilPatched patched;
 		std::string why;
 		DxilPatchCache disk(*shader, candidates);
+		// local change 2026-12-13 (v23.0): the dxil-dump folder wants every shader disassembled, see dump_dir
+		if (dump_dir())
+			disk.file.reset();
 		bool hit = false;
 		if (!retry && disk.file) {
 			Dx12ShaderTimer timer(dx12_shader_stats.cache_load);

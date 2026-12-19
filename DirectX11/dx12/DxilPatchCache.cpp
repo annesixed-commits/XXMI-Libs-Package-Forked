@@ -9,7 +9,12 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 {
 	if (!G->dx12_cache_patched_shaders || !G->SHADER_CACHE_PATH[0])
 		return;
-	auto environment = Dx12DxcCacheIdentity();
+	// local change 2026-12-13 (v23.0): not his identity, which holds the
+	// loader's own link time (every build of ours would throw every file away,
+	// v13.1's reason): dxcompiler.dll + DXIL_PATCH_REVISION (DxilPatch.h).
+	// dxil.dll is left out: a hit is validated again (DxilGameShader).
+	const uint64_t parts[2] = { Dx12DxcIdentity(), DXIL_PATCH_REVISION };
+	auto environment = Dx12DxcCacheIdentity() ? fnv_64_buf(parts, sizeof(parts)) : 0;
 	if (!environment)
 		return;
 	uint32_t configuration = 0;

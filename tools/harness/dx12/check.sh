@@ -58,6 +58,18 @@
 #          without the game list holding the previous resource
 #   ref    the pictures of test and of the mod in case/Mods against those of
 #          the ref folder (setup.sh ref <older d3d11.dll>)
+#          (local, v11.16: also those of mod-tablecbv and mod-tablecbv-side)
+#   secondmip  a texture whose second mip comes before its top mip (harness.cpp,
+#          secondmip, v11.14): a section for the texture of half the size
+#          whose top mip that is (a mod's ...1024 section) matches until the
+#          top mip comes, and with one for the top mip's hash too, all along;
+#          with dx12_defer_upload_hash 2 and 1
+#   tablecbv  a CBV the game creates in every draw's table (harness.cpp,
+#          table_cbv, v11.16): the tables the shim copies for a mod have it
+#          made from the shim's records, as it is not in the shim's mirror
+#   late   test with late=100 (harness.cpp, late_every): pipelines made again in
+#          play with pixel shaders of new hashes, all linked to a [ShaderRegex]
+#          with handling = skip: every watched mesh ends hidden
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
 #   srv-type  a declared pixel SRV passes the override condition in DXIL and DXBC with or without RDEF
 #   dxil-iniparams  a DXIL patch reads a 1D IniParams texture on a game draw
@@ -65,6 +77,11 @@
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
 #   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
 #   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
+#   ahead  (local change 2026-12-14, v23.1) dx12_resources_ahead: the mods' .dds textures of the prefetch history made
+#          before their first draw; cases a-h of ahead_check.py (counts of the report line, no device mismatch, the
+#          picture of key 0, no texture file made on use (h, with its delayed-texture control n since 2026-12-17), the
+#          history file, the spare-time rule, a section a command list
+#          writes, a file missing at the try, other formats); not in the default list
 #   dxil-uav-blocked  an ordinary build must refuse a writable DXIL UAV patch
 #   dxil-uav-replace-blocked  also refuse a UAV injected only by replacement text
 #   dxil-direct-heap-blocked  refuse quoted direct descriptor-heap handles
@@ -97,6 +114,57 @@
 #   video  the mod's mesh drawn with a type = Video texture (../video/case/frames.mp4,
 #          frame_number clock without loop) shows the colour of the video's last
 #          frame by frame 60, as a DDS of that colour does
+#   dxil-background  (v13.3; v23.0: his .bin cache files) with dx12_shader_regex_background = 1
+#          the shaders no cache file knows (ShaderCache/Shaders/v2/Patched/DX12/*.bin)
+#          are patched on the loader's thread: the run ends with the picture of
+#          patching at once, and the next run reads them at once from the files
+#   framedump-shaders  (local change 2026-12-08, h1) one F8 frame analysis capture
+#          (dx12/FrameDump.cpp) of the scene with DXIL shaders, root constants and a CBV
+#          in the table (harness.cpp dxil rootconst tablecbv), with hunting on so that
+#          the shaders' bytes are kept, and F8 read as held at frame 300 (fake-key):
+#          under every draw, log.txt in the FrameAnalysis folder has the root signature
+#          line with the FNV-1a 64 of rootsig.bin and where the root signature has each
+#          b register of the vs and ps (vs-b0, ps-b0 root CBV parameter 0, ps-b1 root
+#          constants parameter 2, ps-b2 table parameter 1 offset 4), and each shader of
+#          the frame once, written to <hash>-<stage>.dxil, whose bytes hash to <hash>
+#          with the loader's shader hash (util.h fnv_64_buf)
+#   compiled-ps-file  (local change 2026-12-09, h2) the scene of custom-sampler-restore
+#          (case/sampler-custom.ini on the mod's mesh, dxil) with log_level = info, its
+#          two ps = lines pointed at the .dxil files harness.exe compile-ps= made of the
+#          HLSL (reflection stripped, as the game's shaders are): every run exits 0, the
+#          picture is that of the HLSL and not that of the scene without the ps lines
+#          (the game's ps), d3d11_log.txt has "Loaded compiled shader: ..." with
+#          "sampler-custom-left.dxil (DXIL," and one with -right, and the logs
+#          (d3d11_log.txt and dx12_report.txt) have no *** line that those of the HLSL
+#          run have not (distinct lines, hex numbers left out)
+#   compiled-dxbc-in-dxil  (local change 2026-12-09, h2) the same scene with the ps =
+#          lines pointed at the .dxbc files compile-ps= made: every run exits 0,
+#          d3d11_log.txt has "Loaded compiled shader: ..." with
+#          "sampler-custom-left.dxbc (DXBC," and one with -right, and the line that
+#          refuses a DXBC file in a game of DXIL shaders once for each file (2 in all),
+#          the picture is that of the scene without the ps lines, run on its own, and
+#          the logs have no *** line that those of that run have not
+#   game-skin-ps  (local change 2026-12-09, h2) the game's skin shaders through the
+#          loader's own draw path: DX12_GAME_SHADERS names the folder of the game's
+#          files af122928234ff1c4-vs.dxil, 854b8644492edace-ps.dxil and the mod's
+#          cc3cfeab0aeca88d-ps.dxil, which are copied into run for the runs and removed
+#          after them (never into the tree). harness.exe dxil game-vs= game-ps= draws a
+#          pipeline of the game's two once a frame; run/Mods is only an ini of the port
+#          (a ShaderOverride on each, checktextureoverride = ib, filter_index = 8520, a
+#          TextureOverride on the index buffer that runs a CustomShader of the mod's ps
+#          when ps == 8520, ps-t7 = ps-t8 in it and ps-t7 = null after it), with
+#          dx12_dump_hashes = 1 and log_level = info. OK when the run exits 0 and
+#          dx12_report.txt has a "Mod draw: ..." line with "ps cc3cfeab0aeca88d (the
+#          mod's)", a "Mod draws with shaders of their own: N made with them" line with
+#          N >= 1 and "0 with the game's for want of a pipeline", and neither log has
+#          "*** No reflection" or "*** A mod's draw was made with the game's shaders
+#          instead". Not in the default list. Three more runs, without ps-t7 = ps-t8,
+#          without ps-t7 = null, and with ps-t7 = a texture from a file (test.dds) in
+#          place of ps-t7 = ps-t8, print what the report has for t7 of the mod's draw
+#          and how many descriptor tables were copied for the mod's views, for (i): t7
+#          is in a table of the game's root signature, so a view the mod binds there
+#          reaches its draw only through a copy of that table, which the file run shows
+#          happening. They do not count for OK; (i) and (ii) get lines of their own.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x run/harness.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
@@ -187,6 +255,26 @@ run_decay() {
 	else
 		echo "decay: FAILED (exit $status, index reaches worked out ${known:-?}, failed ${failed:-?})"
 		echo "  expected: $expect_test"; echo "  got:      $got"
+		ok=0
+	fi
+}
+
+# A pipeline made again is looked at before its new pixel shader is linked, as
+# its vertex shader is linked already: its filter has to be worked out again
+# after the link, and those of the others are kept (DrawPath.cpp,
+# filter_holds). One kept that should not be leaves its meshes drawn.
+expect_late="A=hidden B=hidden C=hidden control=hidden texture=hidden texture_written=hidden texture_control=hidden"
+run_late() {
+	cp case/test.ini run/Mods/test.ini
+	printf '[ShaderRegexLateSkip]\nshader_model = ps_5_0\nhandling = skip\n' > run/Mods/late.ini
+	out=$(cd run && ./harness.exe frames=900 test late=100 dump=late.bmp 2>&1); status=$?
+	rm -f run/Mods/test.ini run/Mods/late.ini
+	got=$(echo "$out" | watched)
+	if [ $status = 0 ] && [ "$got" = "$expect_late" ] && echo "$out" | grep -q "^late: a pipeline made again"; then
+		echo "late: OK ($got)"
+	else
+		echo "late: FAILED (exit $status)"; echo "  expected: $expect_late"; echo "  got:      $got"
+		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
 		ok=0
 	fi
 }
@@ -414,6 +502,39 @@ lowmip_at() {
 	mv run/d3dx.ini.keep run/d3dx.ini
 }
 
+# secondmip (v11.14): the second mip of a texture is uploaded with the scene
+# and its top mip only at frame 300, as ZZZ does. case/secondmip.ini has a
+# section for the texture of half the size whose top mip that second mip is
+# (a mod's ...1024 section): the draws with it are skipped until the top
+# mip's hash replaces that one (TextureHash.cpp second_mip_uploaded). With a
+# section for the top mip's hash (99de3cc1) as well, as the mods have, they
+# are skipped all along, also in the frames the hash changes in.
+expect_secondmip="hidden drawn"
+expect_secondmip_both="hidden hidden hidden hidden hidden hidden"
+secondmip_at() {
+	# secondmip_at <defer> <capture frames>: the second-mip mesh at those
+	# frames with dx12_defer_upload_hash = <defer>
+	cp run/d3dx.ini run/d3dx.ini.keep
+	sed -i "s/^;\?dx12_defer_upload_hash *=.*/dx12_defer_upload_hash = $1/" run/d3dx.ini
+	(cd run && ./harness.exe test secondmip frames=420 capture=$2 2>&1) |
+		sed -n 's/^  mesh *[0-9]* second mip *\(hidden\|drawn\)$/\1/p' | tr '\n' ' ' | sed 's/ $//'
+	mv run/d3dx.ini.keep run/d3dx.ini
+}
+
+run_secondmip() {
+	local bad=0 defer got
+	for defer in 2 1; do
+		cp case/secondmip.ini run/Mods/secondmip.ini
+		got=$(secondmip_at $defer 200,400)
+		[ "$got" = "$expect_secondmip" ] || { echo "  dx12_defer_upload_hash = $defer: ${got:-not reported}, expected $expect_secondmip"; bad=1; }
+		{ cat case/secondmip.ini; printf '[TextureOverrideTestSecondMipTop]\r\nhash = 99de3cc1\r\nhandling = skip\r\n'; } > run/Mods/secondmip.ini
+		got=$(secondmip_at $defer 299,300,301,302,303,400)
+		[ "$got" = "$expect_secondmip_both" ] || { echo "  dx12_defer_upload_hash = $defer, with the top mip's hash too: ${got:-not reported}, expected $expect_secondmip_both"; bad=1; }
+	done
+	rm -f run/Mods/secondmip.ini
+	[ $bad = 0 ] && echo "secondmip: OK" || { echo "secondmip: FAILED"; ok=0; }
+}
+
 run_lowmip() {
 	local bad=0 pair value want got
 	grep -q "^match_lower_mip_textures *=" run/d3dx.ini || { echo "lowmip: FAILED, run/d3dx.ini has no match_lower_mip_textures: run setup.sh again"; ok=0; return; }
@@ -542,6 +663,343 @@ run_legacy_atlas() {
 		ok=0
 	done
 	rm -f "$fixture"
+}
+
+# local change 2026-12-13 (v23.0): dxil-cache-local and dxil-cross are gone with our own _dxil.dat files
+# (his DxilPatchCache.cpp keeps the patched shaders as .bin files; his dxil-cache check tests that).
+# "went to the loader's thread, taken at a present, read at once from cache files" of the run's last
+# "DXIL patches (v23.0)" report line (DxilReportPatches in DxilPatch.cpp)
+dxil_background_counts() {
+	grep '^DXIL patches' run/dx12_report.txt | tail -1 \
+		| sed -E 's/.*since the start ([0-9]+) game shaders went to the loader.s own thread \(([0-9]+) taken at a present.*\), ([0-9]+) read at once from their cache files.*/\1 \2 \3/'
+}
+
+# v13.3 (v23.0: his cache files): with dx12_shader_regex_background = 1 (the DLL's default; setup.sh sets 0) the
+# shaders no cache file knows are patched on the loader's thread and draw unpatched until that is done. Long enough
+# a run ends with the picture that patching at once gives, shaders went to the thread (report: "N went to the
+# loader's own thread"), and the next run reads them at once from his cache files (report: "F read at once",
+# F > 0, fewer on the thread than in run 1), patched from its first frame.
+run_dxil_background() {
+	local a b c first second files q1 f1 q2 f2 cache=run/ShaderCache/Shaders/v2/Patched/DX12
+	cp case/dxil-iniparams.ini run/Mods/dxil-iniparams.ini || { ok=0; return; }
+	cp run/d3dx.ini run/d3dx.ini.dxil-background-backup || { ok=0; return; }
+	mkdir -p run/ShaderCache
+	rm -f $cache/*.bin
+	(cd run && ./harness.exe dxil frames=3000 dump=dxil-background-at-once.bmp >/dev/null 2>&1); c=$?
+	sed -i 's/^dx12_shader_regex_background = 0/dx12_shader_regex_background = 1/' run/d3dx.ini
+	if ! grep -q '^dx12_shader_regex_background = 1' run/d3dx.ini; then
+		mv run/d3dx.ini.dxil-background-backup run/d3dx.ini; rm -f run/Mods/dxil-iniparams.ini
+		echo "dxil-background: FAILED, run/d3dx.ini has no dx12_shader_regex_background = 0 to turn on: run setup.sh again"; ok=0; return
+	fi
+	rm -f $cache/*.bin
+	(cd run && ./harness.exe dxil frames=3000 dump=dxil-background-1.bmp >/dev/null 2>&1); a=$?
+	first=$(dxil_background_counts)
+	files=$(find $cache -name '*.bin' 2>/dev/null | wc -l)
+	(cd run && ./harness.exe dxil frames=3000 dump=dxil-background-2.bmp >/dev/null 2>&1); b=$?
+	second=$(dxil_background_counts)
+	mv run/d3dx.ini.dxil-background-backup run/d3dx.ini
+	rm -f run/Mods/dxil-iniparams.ini
+	# counts: went to the thread, taken at a present, read at once from cache files
+	read q1 _ f1 <<<"$first"
+	read q2 _ f2 <<<"$second"
+	if [ "$a$b$c" = 000 ] && [ "$files" -ge 1 ] && [ "${q1:-0}" -gt 0 ] 2>/dev/null && [ "${f1:-1}" = 0 ] \
+	    && [ "${f2:-0}" -gt 0 ] 2>/dev/null && [ "${q2:-9999999}" -lt "$q1" ] \
+	    && cmp -s run/dxil-background-1.bmp run/dxil-background-at-once.bmp \
+	    && cmp -s run/dxil-background-2.bmp run/dxil-background-at-once.bmp; then
+		echo "dxil-background: OK ($q1 shaders on the loader's thread, $files cache files; runs (thread, taken, from files): $first / $second; the pictures are the one of patching at once)"
+	else
+		echo "dxil-background: FAILED (exit $a $b $c; $files cache files; (thread, taken, from files): $first / $second; pictures: $(cmp -s run/dxil-background-1.bmp run/dxil-background-at-once.bmp && echo same || echo differ) $(cmp -s run/dxil-background-2.bmp run/dxil-background-at-once.bmp && echo same || echo differ))"; ok=0
+	fi
+}
+
+# v13.4 (local, a diagnostic of the loader's): the "Game allocations" lines of dx12_report.txt, what the game
+# creates and destroys. With churn=3 heaps=2 the harness makes 3 buffers (placed in one default heap of its own since
+# the dev's v2.0.0, committed resources before: allocs_check.py follows that) and 2 heaps a frame
+# and lets go of each 3 frames later; allocs_check.py wants exactly that in every line after the first, all of
+# it destroyed young, and each "since the start" line to be the sum of the lines up to it. 4500 frames: the
+# report has a line every 5 s at most, and two are needed.
+run_allocs() {
+	local status out
+	(cd run && ./harness.exe frames=4500 churn=3 heaps=2 >/dev/null 2>&1); status=$?
+	out=$(python "$here/allocs_check.py" run/dx12_report.txt 3 2 2>&1)
+	if [ "$status" = 0 ] && [ "${out%%:*}" = OK ]; then
+		echo "allocs: $out"
+	else
+		echo "allocs: FAILED (exit $status; $out)"; ok=0
+	fi
+}
+
+# v13.5 (local): the game's upload heaps kept and handed back. pages=3 makes 3 upload heaps of 4 MB a frame as the
+# game's allocator does (CREATE_NOT_ZEROED, a placed buffer in each, written, copied from, read again 12 frames
+# later and let go). A page is held 12 frames, longer than the loader's rest of 6 presents, so that a pool without
+# one of its rules hands on a heap that is still held. With the pool (the DLL's default) nearly every one must be a
+# kept heap handed back, and the harness must find its data as it wrote it (it exits with 1 if not: a heap handed
+# to two holders at once); with dx12_pool_upload_heaps = 0 every one is made anew. The pictures of the two runs
+# must be the same.
+# With the pool on, three options each prove one thing: pages-early, the last page gives its heap up at once (a
+# buffer alive in a heap nobody holds: the count of placed resources protects it); pages-late, the first page gets
+# its buffer 8 frames after its heap (a heap held with nothing in it across presents: the reference count protects
+# it); pages-gap=6, a heap let go must not come back sooner than 6 frames later (the rest itself). They are only
+# for the pool on: its reference keeps the heap, and without it a new heap may land at an old address. Each rule
+# of the pool is proven by a mutant build for each rule, see the own-builds README.
+run_pool() {
+	local a b on off
+	(cd run && ./harness.exe frames=4500 pages=3 pages-early pages-late pages-gap=6 dump=pool-on.bmp >/dev/null 2>&1); a=$?
+	on=$(python "$here/pool_check.py" run/dx12_report.txt 3 on 2>&1)
+	cp run/d3dx.ini run/d3dx.ini.pool-backup || { ok=0; return; }
+	sed -i 's/^;dx12_pool_upload_heaps = 1/dx12_pool_upload_heaps = 0/' run/d3dx.ini
+	if ! grep -q '^dx12_pool_upload_heaps = 0' run/d3dx.ini; then
+		mv run/d3dx.ini.pool-backup run/d3dx.ini
+		echo "pool: FAILED, run/d3dx.ini has no ;dx12_pool_upload_heaps = 1 to turn off: run setup.sh again"; ok=0; return
+	fi
+	(cd run && ./harness.exe frames=4500 pages=3 pages-late dump=pool-off.bmp >/dev/null 2>&1); b=$?
+	off=$(python "$here/pool_check.py" run/dx12_report.txt 3 off 2>&1)
+	mv run/d3dx.ini.pool-backup run/d3dx.ini
+	if [ "$a$b" = 00 ] && [ "${on%%:*}" = OK ] && [ "${off%%:*}" = OK ] && cmp -s run/pool-on.bmp run/pool-off.bmp; then
+		echo "pool: $on; $off; the pictures are the same"
+	else
+		echo "pool: FAILED (exit $a $b; on: $on; off: $off; pictures: $(cmp -s run/pool-on.bmp run/pool-off.bmp && echo same || echo differ))"; ok=0
+	fi
+}
+
+# v16.5 (2026-12-05, local): the tricks and the trial of Dx12Common.h. Seven runs of the default scene (five until v18.1), all with
+# XH_CORE=-1: the harness then leaves its frame thread at normal priority (common/isolate.h makes it time-critical
+# otherwise, and neither trick touches a thread that is high already).
+#   trial  dx12_trial = mmcss, dx12_trial_seconds = 4, 14 s: tricks_check.py asks for a "Tricks (v16.5)" line at 5 s
+#          and at 10 s, the trial named, both of its turns seen in them (ON from 4 s to 8 s, off from 8 s to 12 s; with
+#          turns of 2 s or 3 s both lines fall into the same turn), "mmcss" in the "on:" list exactly when the turn is
+#          ON, 2 or more switches by the last line, and a note that the thread joined or left its task
+#   boost  dx12_trial = boost, the same: the note says "priority N -> M" or "priority back to N"
+#   bad    dx12_trial = mmcss with a task that does not exist, 8 s: the turn must read "failed" after the first try,
+#          nothing on, the note names the error
+#   versus dx12_trick = boost, dx12_trial = mmcss, 4 s turns, 14 s (v18.1, 2026-12-06): an ON turn has mmcss alone on
+#          and boost put back to 0, an off turn BOOST alone raised 0 -> 1 after mmcss left (v18.0 and older kept boost
+#          off for the whole trial: they fail it), and mmcss joined at priority 0 (boost put back first)
+#   versus-bad the same with a task that does not exist, 8 s (v18.1): the trial "failed" and BOOST on (a failed mmcss
+#          no longer holds boost off; v18.0 fails it)
+#   both   dx12_trick = mmcss, boost, 9000 frames: only mmcss on (never both), boost's note says why, nothing on trial
+#   none   no key, 9000 frames: no "Tricks" line at all
+# The mmcss runs with dx12_mmcss_task = Playback: a task every Windows has ("Games" cannot be joined on the PC this was
+# written on, see Dx12Common.h). The picture of the "both" run must be that of the "none" run (a trick changes no pixel).
+run_tricks() {
+	local a b c d e f g trial boost bad versus versusbad both none
+	cp run/d3dx.ini run/d3dx.ini.tricks-backup || { ok=0; return; }
+	sed -i -e 's/^;dx12_trial =/dx12_trial = mmcss/' -e 's/^;dx12_trial_seconds = 300/dx12_trial_seconds = 4/' \
+		-e 's/^;dx12_mmcss_task = Games/dx12_mmcss_task = Playback/' run/d3dx.ini
+	if ! grep -q '^dx12_trial = mmcss' run/d3dx.ini || ! grep -q '^dx12_trial_seconds = 4' run/d3dx.ini \
+	   || ! grep -q '^dx12_mmcss_task = Playback' run/d3dx.ini; then
+		mv run/d3dx.ini.tricks-backup run/d3dx.ini
+		echo "tricks: FAILED, run/d3dx.ini has no ;dx12_trial = / ;dx12_trial_seconds = 300 / ;dx12_mmcss_task = Games to set: run setup.sh again"; ok=0; return
+	fi
+	(cd run && XH_CORE=-1 ./harness.exe min-ms=14000 >/dev/null 2>&1); a=$?
+	trial=$(python "$here/tricks_check.py" run/dx12_report.txt trial 2>&1)
+	sed -i 's/^dx12_trial = mmcss/dx12_trial = boost/' run/d3dx.ini
+	(cd run && XH_CORE=-1 ./harness.exe min-ms=14000 >/dev/null 2>&1); e=$?
+	boost=$(python "$here/tricks_check.py" run/dx12_report.txt boost 2>&1)
+	sed -i -e 's/^dx12_trial = boost/dx12_trial = mmcss/' -e 's/^dx12_mmcss_task = Playback/dx12_mmcss_task = No Such Task/' run/d3dx.ini
+	(cd run && XH_CORE=-1 ./harness.exe min-ms=8000 >/dev/null 2>&1); d=$?
+	bad=$(python "$here/tricks_check.py" run/dx12_report.txt bad 2>&1)
+	cp run/d3dx.ini.tricks-backup run/d3dx.ini
+	sed -i -e 's/^;dx12_trick =/dx12_trick = boost/' -e 's/^;dx12_trial =/dx12_trial = mmcss/' \
+		-e 's/^;dx12_trial_seconds = 300/dx12_trial_seconds = 4/' -e 's/^;dx12_mmcss_task = Games/dx12_mmcss_task = Playback/' run/d3dx.ini
+	if ! grep -q '^dx12_trick = boost' run/d3dx.ini || ! grep -q '^dx12_trial = mmcss' run/d3dx.ini \
+	   || ! grep -q '^dx12_trial_seconds = 4' run/d3dx.ini || ! grep -q '^dx12_mmcss_task = Playback' run/d3dx.ini; then
+		mv run/d3dx.ini.tricks-backup run/d3dx.ini
+		echo "tricks: FAILED, run/d3dx.ini has no ;dx12_trick = / ;dx12_trial = / ;dx12_trial_seconds = 300 / ;dx12_mmcss_task = Games to set: run setup.sh again"; ok=0; return
+	fi
+	(cd run && XH_CORE=-1 ./harness.exe min-ms=14000 >/dev/null 2>&1); f=$?
+	versus=$(python "$here/tricks_check.py" run/dx12_report.txt versus 2>&1)
+	sed -i 's/^dx12_mmcss_task = Playback/dx12_mmcss_task = No Such Task/' run/d3dx.ini
+	(cd run && XH_CORE=-1 ./harness.exe min-ms=8000 >/dev/null 2>&1); g=$?
+	versusbad=$(python "$here/tricks_check.py" run/dx12_report.txt versus-bad 2>&1)
+	cp run/d3dx.ini.tricks-backup run/d3dx.ini
+	sed -i -e 's/^;dx12_trick =/dx12_trick = mmcss, boost/' -e 's/^;dx12_mmcss_task = Games/dx12_mmcss_task = Playback/' run/d3dx.ini
+	if ! grep -q '^dx12_trick = mmcss, boost' run/d3dx.ini || ! grep -q '^dx12_mmcss_task = Playback' run/d3dx.ini; then
+		mv run/d3dx.ini.tricks-backup run/d3dx.ini
+		echo "tricks: FAILED, run/d3dx.ini has no ;dx12_trick = to set: run setup.sh again"; ok=0; return
+	fi
+	(cd run && XH_CORE=-1 ./harness.exe frames=9000 dump=tricks-both.bmp >/dev/null 2>&1); b=$?
+	both=$(python "$here/tricks_check.py" run/dx12_report.txt both 2>&1)
+	mv run/d3dx.ini.tricks-backup run/d3dx.ini
+	(cd run && XH_CORE=-1 ./harness.exe frames=9000 dump=tricks-none.bmp >/dev/null 2>&1); c=$?
+	none=$(python "$here/tricks_check.py" run/dx12_report.txt none 2>&1)
+	if [ "$a$b$c$d$e$f$g" = 0000000 ] && [ "${trial%%:*}" = OK ] && [ "${boost%%:*}" = OK ] && [ "${bad%%:*}" = OK ] \
+	   && [ "${versus%%:*}" = OK ] && [ "${versusbad%%:*}" = OK ] && [ "${both%%:*}" = OK ] && [ "${none%%:*}" = OK ] \
+	   && cmp -s run/tricks-both.bmp run/tricks-none.bmp; then
+		echo "tricks: mmcss on trial: $trial; boost on trial: $boost; a task that is not there: $bad; boost kept, mmcss on trial: $versus; the same with a task that is not there: $versusbad; both named: $both; none: $none; the pictures are the same"
+	else
+		echo "tricks: FAILED (exit $a $b $c $d $e $f $g; trial: $trial; boost: $boost; bad: $bad; versus: $versus; versus-bad: $versusbad; both: $both; none: $none; pictures: $(cmp -s run/tricks-both.bmp run/tricks-none.bmp && echo same || echo differ))"; ok=0
+	fi
+}
+
+# v16.4 (2026-12-05, local): [Logging] spike_log_light, the cheap mode of the spike log (profiling.h: only the
+# measurements met a few times a frame stay on). Two runs of the default scene for 12 s with spike_log_threshold = 25:
+# one with spike_log_light = 1, one without. spike_check.py asks of the light run: the log is there, its head says
+# "Light", it has summaries, no measurement of a summary runs more than 20 times a frame (on the render thread or on
+# another), the Present call is in it once a frame, no "Per frame:" counts, and a slow frame's remainder is named
+# "outside the measured parts"; of the full run: a measurement that runs more than 20 times a frame IS there (else the
+# first test proves nothing) and the remainder is named "outside 3DMigoto". What light costs is not asked here (a time):
+# bench.sh with the key in run/d3dx.ini and not in ref/d3dx.ini says it (the own-builds README has the numbers).
+# v23.0 (2026-12-14, local): both runs with pause=200,300 (the harness sleeps 300 ms before frame 200), so each log
+# has a slow frame to check. Before, the check needed one to happen by itself in 12 s: on v23.0 none did and the
+# check FAILED with nothing wrong (the same runs with the pause passed: v23-facts\spike-light-forced.txt).
+run_spike_light() {
+	local a b light full
+	cp run/d3dx.ini run/d3dx.ini.spike-backup || { ok=0; return; }
+	sed -i -e 's/^spike_log_threshold = 0/spike_log_threshold = 25/' -e 's/^spike_log_light = 0/spike_log_light = 1/' run/d3dx.ini
+	if ! grep -q '^spike_log_threshold = 25' run/d3dx.ini || ! grep -q '^spike_log_light = 1' run/d3dx.ini; then
+		mv run/d3dx.ini.spike-backup run/d3dx.ini
+		echo "spike-light: FAILED, run/d3dx.ini has no spike_log_threshold = 0 / spike_log_light = 0 to set: run setup.sh again"; ok=0; return
+	fi
+	rm -f run/d3d11_spike_log.txt
+	(cd run && ./harness.exe min-ms=12000 pause=200,300 >/dev/null 2>&1); a=$?
+	light=$(python "$here/spike_check.py" run/d3d11_spike_log.txt light 2>&1)
+	sed -i 's/^spike_log_light = 1/spike_log_light = 0/' run/d3dx.ini
+	rm -f run/d3d11_spike_log.txt
+	# v18.0 (2026-12-06): with a time limit (exit 124 = ended after 300 s). The full log hooks wait functions of
+	# kernelbase, and on the dev's v2.1.0 one of them hung this run for 35 minutes (WaitTiming.cpp,
+	# shares_page_with_virtual_protect).
+	(cd run && timeout 300 ./harness.exe min-ms=12000 pause=200,300 >/dev/null 2>&1); b=$?
+	full=$(python "$here/spike_check.py" run/d3d11_spike_log.txt full 2>&1)
+	mv run/d3dx.ini.spike-backup run/d3dx.ini
+	rm -f run/d3d11_spike_log.txt
+	if [ "$a$b" = 00 ] && [ "${light%%:*}" = OK ] && [ "${full%%:*}" = OK ]; then
+		echo "spike-light: light: $light; full: $full"
+	else
+		echo "spike-light: FAILED (exit $a $b; light: $light; full: $full)"; ok=0
+	fi
+}
+
+# v17.1 (2026-12-05, local): the CPU line of the spike log (profiling.cpp: how long the render thread and the whole
+# process ran on a processor in a frame). Three runs of 12 s with spike_log_threshold = 25 and spike_log_light = 1
+# (the full log is not run here: the line is written by the same code in both modes): one
+# with pause=200,300 (the harness sleeps 300 ms before frame 200: the render thread must have run under 20% of that
+# frame, and the process under 50%), one with burn=200,300 (it spins for 300 ms: over 80%) and one with pause=200,300
+# pause-spin (it sleeps while another thread of the harness spins: the render thread under 20%, the process over
+# 80%, which tells the thread's number from the process's). spike_cpu_check.py asks of each: the slow frame of 300 ms
+# or more has a CPU line, the thread's number is never over 1.1 times the frame's, every summary has its CPU line.
+run_spike_cpu() {
+	local a b c paused burned other
+	cp run/d3dx.ini run/d3dx.ini.spike-cpu-backup || { ok=0; return; }
+	sed -i -e 's/^spike_log_threshold = 0/spike_log_threshold = 25/' -e 's/^spike_log_light = 0/spike_log_light = 1/' run/d3dx.ini
+	if ! grep -q '^spike_log_threshold = 25' run/d3dx.ini || ! grep -q '^spike_log_light = 1' run/d3dx.ini; then
+		mv run/d3dx.ini.spike-cpu-backup run/d3dx.ini
+		echo "spike-cpu: FAILED, run/d3dx.ini has no spike_log_threshold = 0 / spike_log_light = 0 to set: run setup.sh again"; ok=0; return
+	fi
+	rm -f run/d3d11_spike_log.txt
+	(cd run && ./harness.exe min-ms=12000 pause=200,300 >/dev/null 2>&1); a=$?
+	paused=$(python "$here/spike_cpu_check.py" run/d3d11_spike_log.txt pause 2>&1)
+	rm -f run/d3d11_spike_log.txt
+	(cd run && ./harness.exe min-ms=12000 burn=200,300 >/dev/null 2>&1); b=$?
+	burned=$(python "$here/spike_cpu_check.py" run/d3d11_spike_log.txt burn 2>&1)
+	rm -f run/d3d11_spike_log.txt
+	(cd run && ./harness.exe min-ms=12000 pause=200,300 pause-spin >/dev/null 2>&1); c=$?
+	other=$(python "$here/spike_cpu_check.py" run/d3d11_spike_log.txt other 2>&1)
+	mv run/d3dx.ini.spike-cpu-backup run/d3dx.ini
+	rm -f run/d3d11_spike_log.txt
+	if [ "$a$b$c" = 000 ] && [ "${paused%%:*}" = OK ] && [ "${burned%%:*}" = OK ] && [ "${other%%:*}" = OK ]; then
+		echo "spike-cpu: pause: $paused; burn: $burned; other thread: $other"
+	else
+		echo "spike-cpu: FAILED (exit $a $b $c; pause: $paused; burn: $burned; other thread: $other)"; ok=0
+	fi
+}
+
+# v16.3 (2026-12-05, local): the report's "Frame times (v16.3)" line, the loader's own count of long frames (see
+# FRAME_LIMITS_MS in ResourceTracker.cpp). Two runs of 1500 frames that each make one zeroed 64 MB upload heap a frame
+# (pool-zero's run B): with the pool on a frame takes about 7 ms on this PC, with dx12_pool_upload_heaps = 0 about
+# 27 ms. frames_check.py asks of both: a line about every 5 s, their frames add up to the presents, each count within
+# the one before it, the times in order; of the pool-on run (mode fast) that under 1 frame in 10 is over 20 ms; of the
+# pool-off run (mode slow) that over 8 in 10 are, and that what the game spent making heaps in the frames over 25 ms
+# is above 0 (it makes one in each). Pipelines: at least one made in the run (the harness makes its own at the start).
+# The numbers are this PC's: on a much faster or slower one the two shares may not hold.
+run_frames() {
+	local a b on off
+	(cd run && ./harness.exe frames=1500 pages=1 pages-zeroed pages-mb=64 >/dev/null 2>&1); a=$?
+	on=$(python "$here/frames_check.py" run/dx12_report.txt fast 2>&1)
+	cp run/d3dx.ini run/d3dx.ini.frames-backup || { ok=0; return; }
+	sed -i 's/^;dx12_pool_upload_heaps = 1/dx12_pool_upload_heaps = 0/' run/d3dx.ini
+	if ! grep -q '^dx12_pool_upload_heaps = 0' run/d3dx.ini; then
+		mv run/d3dx.ini.frames-backup run/d3dx.ini
+		echo "frames: FAILED, run/d3dx.ini has no ;dx12_pool_upload_heaps = 1 to turn off: run setup.sh again"; ok=0; return
+	fi
+	(cd run && ./harness.exe frames=1500 pages=1 pages-zeroed pages-mb=64 >/dev/null 2>&1); b=$?
+	off=$(python "$here/frames_check.py" run/dx12_report.txt slow 2>&1)
+	mv run/d3dx.ini.frames-backup run/d3dx.ini
+	if [ "$a$b" = 00 ] && [ "${on%%:*}" = OK ] && [ "${off%%:*}" = OK ]; then
+		echo "frames: pool on: $on; pool off: $off"
+	else
+		echo "frames: FAILED (exit $a $b; pool on: $on; pool off: $off)"; ok=0
+	fi
+}
+
+# v16.1 (2026-12-04): the heap pool also follows the upload heaps made WITHOUT CREATE_NOT_ZEROED (the game 3.4's) and
+# hands one back only after a job of the loader's has zeroed the whole heap. Two runs of the harness with pages-zeroed
+# (heaps made with flags 0; each holder writes a stamp near the start, the middle and the end of its heap; a heap
+# CreateHeap returns is read back before anything is written into it: the first, middle and last 256 bytes and every
+# stamp's place must be zero, else "FAILED page zero"; a fresh heap from the system is zero, so the check also passes
+# with the pool off). Three runs, each with the pool on and with dx12_pool_upload_heaps = 0:
+#   A  = 4 MB heaps, ONE a frame (frames=4500 pages=1 pages-late pages-gap=6): what one zeroing job a present keeps
+#        up with, so pool_check asks that at least 8 in 10 requests are served by a hand-back (mode zeroed-steady),
+#        and the gap check holds (no heap is destroyed, so no address comes back by itself);
+#   A2 = 4 MB heaps, THREE a frame with pages-early and pages-late and NO gap check: the overload on purpose. The
+#        requests come faster than the jobs, the pool fills to its caps, the heaps after that are not followed and
+#        Windows gives their addresses out again (which a gap check would read as "came back too soon": the first
+#        run of this check, 2026-12-04 07:24, failed on exactly that); a buffer alive in a heap the game let go
+#        (pages-early) must stop the zeroing as it stops a hand-back (else "FAILED page data");
+#   B  = the game's shape, 64 MB heaps (frames=1500, a fixed count: the picture depends on the number of frames, so
+#        min-ms, which draws frames until a time has passed, cannot be used where pictures are compared; 1500 frames
+#        take about 10 s with the pool on, enough for a report line, and about 40 s with it off: a zeroed 64 MB heap
+#        a frame costs about 20 ms here, 27 ms a frame against 7). The loader's "too much unused" stop bounds the
+#        memory: the 12 heaps the harness holds and the pool's unused ones.
+# The pool-off runs leave out pages-early and pages-gap (they are for the pool on only). The pictures of
+# on and off the same, no "FAILED page" line, and pool_check.py (mode zeroed on the reports of the pool-on runs: heaps
+# zeroed and handed back zeroed, no zeroing failed; mode zeroed-off on the pool-off runs: no zeroing line).
+# v16.2: pool_check.py asks of the pool-on runs as well that heaps were MADE AHEAD (the loader's rule 5: when the game
+# had to make a heap of the zeroed kind itself, a job makes more of that description; the line "Game heap pool made
+# ahead (v16.2)") and that none could not be made, and of the pool-off runs that there is no such line. Not checked
+# here: v16.2's other change, that the first GB of unused heaps is not let go after 10 minutes (no run is that long).
+run_pool_zero() {
+	local a a2 b c c2 d on_a on_a2 on_b off_a off_a2 off_b bad
+	rm -f run/pool-zero-*.log
+	(cd run && ./harness.exe frames=4500 pages=1 pages-zeroed pages-late pages-gap=6 dump=pool-zero-a-on.bmp >pool-zero-a-on.log 2>&1); a=$?
+	on_a=$(python "$here/pool_check.py" run/dx12_report.txt 1 zeroed-steady 2>&1)
+	(cd run && ./harness.exe frames=1500 pages=3 pages-zeroed pages-early pages-late dump=pool-zero-a2-on.bmp >pool-zero-a2-on.log 2>&1); a2=$?
+	on_a2=$(python "$here/pool_check.py" run/dx12_report.txt 3 zeroed 2>&1)
+	(cd run && ./harness.exe frames=1500 pages=1 pages-zeroed pages-mb=64 dump=pool-zero-b-on.bmp >pool-zero-b-on.log 2>&1); b=$?
+	on_b=$(python "$here/pool_check.py" run/dx12_report.txt 1 zeroed 2>&1)
+	cp run/d3dx.ini run/d3dx.ini.pool-backup || { ok=0; return; }
+	sed -i 's/^;dx12_pool_upload_heaps = 1/dx12_pool_upload_heaps = 0/' run/d3dx.ini
+	if ! grep -q '^dx12_pool_upload_heaps = 0' run/d3dx.ini; then
+		mv run/d3dx.ini.pool-backup run/d3dx.ini
+		echo "pool-zero: FAILED, run/d3dx.ini has no ;dx12_pool_upload_heaps = 1 to turn off: run setup.sh again"; ok=0; return
+	fi
+	(cd run && ./harness.exe frames=4500 pages=1 pages-zeroed pages-late dump=pool-zero-a-off.bmp >pool-zero-a-off.log 2>&1); c=$?
+	off_a=$(python "$here/pool_check.py" run/dx12_report.txt 1 zeroed-off 2>&1)
+	(cd run && ./harness.exe frames=1500 pages=3 pages-zeroed pages-late dump=pool-zero-a2-off.bmp >pool-zero-a2-off.log 2>&1); c2=$?
+	off_a2=$(python "$here/pool_check.py" run/dx12_report.txt 3 zeroed-off 2>&1)
+	(cd run && ./harness.exe frames=1500 pages=1 pages-zeroed pages-mb=64 dump=pool-zero-b-off.bmp >pool-zero-b-off.log 2>&1); d=$?
+	off_b=$(python "$here/pool_check.py" run/dx12_report.txt 1 zeroed-off 2>&1)
+	mv run/d3dx.ini.pool-backup run/d3dx.ini
+	bad=$(grep -h '^FAILED page' run/pool-zero-*.log | head -1)
+	if [ "$a$a2$b$c$c2$d" = 000000 ] && [ -z "$bad" ] && [ "${on_a%%:*}" = OK ] && [ "${on_a2%%:*}" = OK ] && [ "${on_b%%:*}" = OK ] \
+	   && [ "${off_a%%:*}" = OK ] && [ "${off_a2%%:*}" = OK ] && [ "${off_b%%:*}" = OK ] \
+	   && cmp -s run/pool-zero-a-on.bmp run/pool-zero-a-off.bmp && cmp -s run/pool-zero-a2-on.bmp run/pool-zero-a2-off.bmp \
+	   && cmp -s run/pool-zero-b-on.bmp run/pool-zero-b-off.bmp; then
+		echo "pool-zero: A (4 MB, one a frame): $on_a; A2 (4 MB, three a frame): $on_a2; B (64 MB): $on_b; pool off: no zeroing line in the three; the pictures are the same"
+	else
+		echo "pool-zero: FAILED (exit $a $a2 $b $c $c2 $d; $bad; A on: $on_a; A2 on: $on_a2; B on: $on_b; A off: $off_a; A2 off: $off_a2; B off: $off_b; pictures: $(cmp -s run/pool-zero-a-on.bmp run/pool-zero-a-off.bmp && cmp -s run/pool-zero-a2-on.bmp run/pool-zero-a2-off.bmp && cmp -s run/pool-zero-b-on.bmp run/pool-zero-b-off.bmp && echo same || echo differ))"; ok=0
+	fi
+}
+
+# v23.1 (2026-12-14, local): dx12_resources_ahead, the mods' texture files made before their first draw (see
+# ahead_check.py for its cases, h's control n added 2026-12-17 (v23.4): runs of the harness with generated 8 MB .dds files and a prepared history file,
+# read from the report line, the logs, the pictures and the history file after the run). Prints one line,
+# "ahead: OK (...)" or "ahead: FAILED (<case>: why)". The files are made in run/Mods/ahead and removed after.
+run_ahead() {
+	local out
+	out=$(python "$here/ahead_check.py" run 2>&1)
+	echo "$out"
+	case $out in "ahead: OK"*) ;; *) ok=0 ;; esac
 }
 
 run_dxil_failures() {
@@ -1220,6 +1678,32 @@ run_ref() {
 	compare test 900 test test.bmp
 	rm -f run/Mods/test.ini ref/Mods/test.ini
 	compare mod 1300 "" mod.bmp
+	# v11.16: with a CBV in every draw's table (harness.cpp, table_cbv),
+	# which the tables copied for the mod get from the shim's records
+	compare mod-tablecbv 1300 tablecbv mod-tablecbv.bmp
+	# The same with a heap of the size ZZZ makes, which leaves no room for
+	# a reserve: the copies go to the side heap, the game's tables as well
+	compare mod-tablecbv-side 1300 "tablecbv heap=1000000" mod-tablecbv-side.bmp
+}
+
+run_tablecbv() {
+	# v11.16: the CBV in every draw's table (harness.cpp, table_cbv) shows
+	# in the picture of the mod in case/Mods, and the tables copied for the
+	# mod have it made from the shim's records rather than its mirror (the
+	# dx12_report line, which needs dx12_dump_hashes). ref compares that
+	# picture with the ref folder's.
+	local plain cbv made
+	plain=$(cd run && ./harness.exe frames=1300 dump=mod-plain.bmp 2>&1 | grep "^picture checksum")
+	cp run/d3dx.ini run/d3dx.ini.keep
+	sed -i "s/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/" run/d3dx.ini
+	cbv=$(cd run && ./harness.exe frames=1300 tablecbv dump=mod-tablecbv.bmp 2>&1 | grep "^picture checksum")
+	mv run/d3dx.ini.keep run/d3dx.ini
+	made=$(grep -o "([0-9]* of them CBVs made from their records)" run/dx12_report.txt | tr -dc '0-9\n' | sort -n | tail -1)
+	if [ -n "$plain" ] && [ -n "$cbv" ] && [ "$plain" != "$cbv" ] && [ "${made:-0}" -gt 0 ]; then
+		echo "tablecbv: OK ($made CBVs made from records in 300 frames; $cbv)"
+	else
+		echo "tablecbv: FAILED (plain [$plain], tablecbv [$cbv], CBVs made from records: ${made:-none})"; ok=0
+	fi
 }
 
 filter_picture() {
@@ -1354,6 +1838,314 @@ run = RestoreInitialTextures
 	fi
 }
 
+# local change 2026-12-08 (h1): framedump-shaders, see the head of this file. The harness keeps the
+# FrameAnalysis folder in run until the next run of this check.
+run_framedump_shaders() {
+	local status got
+	cp run/d3dx.ini run/d3dx.ini.framedump-backup || { ok=0; return; }
+	sed -i 's/^hunting = 0$/hunting = 1/' run/d3dx.ini
+	if ! grep -q '^hunting = 1$' run/d3dx.ini || ! grep -q '^analyse_frame = no_modifiers VK_F8$' run/d3dx.ini; then
+		mv run/d3dx.ini.framedump-backup run/d3dx.ini
+		echo "framedump-shaders: FAILED, run/d3dx.ini has no hunting = 0 / analyse_frame = no_modifiers VK_F8 to use: run setup.sh again"; ok=0; return
+	fi
+	rm -rf run/FrameAnalysis-* run/rootsig.bin
+	(cd run && ./harness.exe dxil rootconst tablecbv frames=600 fake-key=0x77 keyframe=300 >framedump-shaders.log 2>&1); status=$?
+	mv run/d3dx.ini.framedump-backup run/d3dx.ini
+	got=$(python - run 2>&1 <<'EOF'
+import glob, os, re, sys
+
+def fnv1a_64(data):	# FNV-1a 64, of the root signature
+	h = 0xcbf29ce484222325
+	for c in data:
+		h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
+	return h
+
+def fnv_64_buf(data):	# util.h: FNV-1 from 0, the loader's shader hash
+	h = 0
+	for c in data:
+		h = ((h * 0x100000001b3) & 0xffffffffffffffff) ^ c
+	return h
+
+run = sys.argv[1]
+folders = glob.glob(os.path.join(run, 'FrameAnalysis-*'))
+if len(folders) != 1 or not os.path.isfile(os.path.join(run, 'rootsig.bin')):
+	sys.exit('%u FrameAnalysis folders in run (one wanted), rootsig.bin %s' % (len(folders),
+		'there' if os.path.isfile(os.path.join(run, 'rootsig.bin')) else 'missing'))
+folder = folders[0]
+signature = 'root signature %016x' % fnv1a_64(open(os.path.join(run, 'rootsig.bin'), 'rb').read())
+want_b = ['ps-b0: root CBV, parameter 0', 'ps-b1: root constants, parameter 2', 'ps-b2: table, parameter 1, offset 4',
+	'vs-b0: root CBV, parameter 0']
+draws, draw = [], None
+for line in open(os.path.join(folder, 'log.txt'), encoding='ascii', errors='replace').read().splitlines():
+	if re.match(r'\d{6} Draw', line):
+		draw = [line[:6]]
+		draws.append(draw)
+	elif draw is not None and line.startswith('       '):
+		draw.append(line.strip())
+	else:
+		draw = None
+problems, files, seen = [], {}, {}
+for draw in draws:
+	number, lines = draw[0], draw[1:]
+	if [l for l in lines if l.startswith('root signature')] != [signature]:
+		problems.append('%s: %s' % (number, [l for l in lines if l.startswith('root signature')] or 'no root signature line'))
+	got_b = sorted(l for l in lines if re.match(r'(vs|ps)-b\d+:', l))
+	if got_b != want_b:
+		problems.append('%s: b registers %s' % (number, got_b))
+	for l in lines:
+		m = re.fullmatch(r'(vs|hs|ds|gs|ps)=([0-9a-f]{16}) (written to (\S+)|not kept \(no bytes\))', l)
+		if not m:
+			continue
+		if m.group(2) in seen:
+			problems.append('%s: %s again (first at %s)' % (number, m.group(2), seen[m.group(2)]))
+		seen[m.group(2)] = number
+		if not m.group(4):
+			problems.append('%s: %s' % (number, l))
+		elif m.group(4) != '%s-%s.dxil' % (m.group(2), m.group(1)):
+			problems.append('%s: %s is not %s-%s.dxil' % (number, m.group(4), m.group(2), m.group(1)))
+		else:
+			files[m.group(4)] = m.group(2)
+	for stage, shader in re.findall(r'(vs|hs|ds|gs|ps)=([0-9a-f]{16})', next((l for l in lines if re.fullmatch(r'(\w\w=[0-9a-f]{16}-?)+', l)), '')):
+		if shader not in seen:
+			problems.append('%s: %s=%s not written before' % (number, stage, shader))
+for name, shader in files.items():
+	path = os.path.join(folder, name)
+	data = open(path, 'rb').read() if os.path.isfile(path) else None
+	if data is None or fnv_64_buf(data) != int(shader, 16) or data[:4] != b'DXBC' or b'DXIL' not in data:
+		problems.append('%s: %s' % (name, 'missing' if data is None else 'not the DXIL of that hash'))
+on_disk = sorted(f for f in os.listdir(folder) if re.fullmatch(r'[0-9a-f]{16}-\w\w\.dx(il|bc)', f))
+if on_disk != sorted(files):
+	problems.append('shader files on disk %u, written lines %u' % (len(on_disk), len(files)))
+ps = sum(name.endswith('-ps.dxil') for name in files)
+vs = sum(name.endswith('-vs.dxil') for name in files)
+if not draws or not ps or not vs:
+	problems.append('%u draws, %u ps and %u vs files' % (len(draws), ps, vs))
+if problems:
+	sys.exit('%u problems, the first: %s' % (len(problems), '; '.join(problems[:4])))
+print('OK: %u draws, %u shader files (%u ps, %u vs) each hashing to its name, %s (FNV-1a 64 of rootsig.bin) and %s under every draw'
+	% (len(draws), len(files), ps, vs, signature, '; '.join(want_b)))
+EOF
+)
+	if [ $status = 0 ] && [ "${got%%:*}" = OK ]; then
+		echo "framedump-shaders: $got"
+	else
+		echo "framedump-shaders: FAILED (exit $status) $got"; ok=0
+	fi
+}
+
+# local change 2026-12-09 (h2): compiled-ps-file and compiled-dxbc-in-dxil, see the head of this file.
+# compiled_prepare: the scene of custom-sampler-restore in run/Mods/mod/mod.ini, with log_level = info in
+# run/d3dx.ini; both files are backed up first, and compiled_restore puts them back and removes the
+# sampler-custom-* files of run/Mods/mod (the HLSL and the compiled files; since v23, on his v3.2.0, the
+# loader caches compiled HLSL under ShaderCache\Shaders\v2, not as .bin files next to it).
+# The pictures, outputs and logs of the runs stay in run as compiled-<name>.*, as other checks leave theirs.
+compiled_prepare() {
+	local mod=run/Mods/mod/mod.ini
+	cp "$mod" "$mod.compiled-backup" && cp run/d3dx.ini run/d3dx.ini.compiled-backup || return 1
+	sed -i '/^\[TextureOverrideMesh100\]/,/^\[/{ /^ps-t0 = ResourceModDiffuse$/d; s/^drawindexed = auto$/run = CommandListSamplerCustom/; }' "$mod"
+	cat case/sampler-custom.ini >> "$mod"
+	cp case/sampler-custom-*.hlsl run/Mods/mod/ || return 1
+	sed -i 's/^log_level = disabled$/log_level = info/' run/d3dx.ini
+	grep -q '^log_level = info$' run/d3dx.ini
+}
+
+compiled_restore() {
+	local mod=run/Mods/mod/mod.ini
+	[ -f "$mod.compiled-backup" ] && mv "$mod.compiled-backup" "$mod"
+	[ -f run/d3dx.ini.compiled-backup ] && mv run/d3dx.ini.compiled-backup run/d3dx.ini
+	rm -f run/Mods/mod/sampler-custom-*
+}
+
+compiled_compile() {
+	# harness.exe compile-ps= for both pixel shaders of the scene: sampler-custom-left/right.dxil and .dxbc
+	# next to the HLSL; prints the exit status, the output goes to run/compiled-compile.out
+	(cd run && timeout 60 ./harness.exe compile-ps=Mods/mod/sampler-custom-left.hlsl \
+		&& timeout 60 ./harness.exe compile-ps=Mods/mod/sampler-custom-right.hlsl) >run/compiled-compile.out 2>&1
+	echo $?
+}
+
+compiled_run() {
+	# compiled_run <name>: the scene as mod.ini has it now, its picture run/compiled-<name>.bmp; the
+	# loader's log and dx12_report.txt of the run kept as run/compiled-<name>.log and .report (the
+	# picture, log and report of an earlier run removed first); prints the exit status
+	local status
+	rm -f run/d3d11_log.txt run/dx12_report.txt run/compiled-$1.bmp run/compiled-$1.log run/compiled-$1.report
+	(cd run && timeout 60 ./harness.exe dxil frames=60 dump=compiled-$1.bmp >compiled-$1.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/compiled-$1.log 2>/dev/null
+	cp run/dx12_report.txt run/compiled-$1.report 2>/dev/null
+	echo $status
+}
+
+compiled_stars() {
+	# compiled_stars <name>: the distinct *** lines of run <name>'s log and report, with hex numbers (0x...
+	# and runs of 8 or more hex digits: pointers, hashes) written as #
+	cat run/compiled-$1.log run/compiled-$1.report 2>/dev/null | tr -d '\r' | grep -a '\*\*\*' |
+		sed -E 's/0x[0-9a-fA-F]+/0x#/g; s/[0-9a-fA-F]{8,}/#/g' | sort -u
+}
+
+run_compiled_ps_file() {
+	local mod=run/Mods/mod/mod.ini a b c compile side fail="" new
+	compiled_prepare || { compiled_restore; echo "compiled-ps-file: FAILED to prepare the scene"; ok=0; return; }
+	a=$(compiled_run hlsl)
+	compile=$(compiled_compile)
+	sed -i 's/^ps = \(sampler-custom-[a-z]*\)\.hlsl$/ps = \1.dxil/' "$mod"
+	b=$(compiled_run dxil)
+	sed -i '/^ps = sampler-custom-[a-z]*\.dxil$/d' "$mod"
+	c=$(compiled_run game-ps)
+	compiled_restore
+	[ "$a$compile$b$c" = 0000 ] || fail="$fail exit: hlsl $a, compile-ps $compile, dxil $b, without ps $c;"
+	[ -f run/compiled-hlsl.log ] || fail="$fail the HLSL run wrote no d3d11_log.txt;"
+	cmp -s run/compiled-hlsl.bmp run/compiled-dxil.bmp || fail="$fail the picture of the .dxil files is not that of the HLSL;"
+	cmp -s run/compiled-hlsl.bmp run/compiled-game-ps.bmp && fail="$fail the picture of the HLSL is that of the game's ps;"
+	for side in left right; do
+		grep -a -q "Loaded compiled shader: .*sampler-custom-$side\.dxil (DXIL, [0-9]* bytes)" run/compiled-dxil.log 2>/dev/null ||
+			fail="$fail no Loaded compiled shader line for sampler-custom-$side.dxil;"
+	done
+	new=$(comm -13 <(compiled_stars hlsl) <(compiled_stars dxil))
+	[ -z "$new" ] || fail="$fail *** lines the HLSL run has not: $(echo "$new" | head -3 | tr '\n' '|');"
+	if [ -z "$fail" ]; then
+		echo "compiled-ps-file: OK (the .dxil files draw the picture of the HLSL, which is not that of the game's ps; $(sed -n 's/.*Loaded compiled shader: .*\(sampler-custom-[a-z]*\.dxil (DXIL, [0-9]* bytes)\).*/\1/p' run/compiled-dxil.log | tr -d '\r' | sort -u | tr '\n' ' ')loaded; no *** line the HLSL run has not)"
+	else
+		echo "compiled-ps-file: FAILED:$fail"; ok=0
+	fi
+}
+
+run_compiled_dxbc_in_dxil() {
+	local mod=run/Mods/mod/mod.ini d c compile side count refused fail="" new
+	compiled_prepare || { compiled_restore; echo "compiled-dxbc-in-dxil: FAILED to prepare the scene"; ok=0; return; }
+	compile=$(compiled_compile)
+	sed -i 's/^ps = \(sampler-custom-[a-z]*\)\.hlsl$/ps = \1.dxbc/' "$mod"
+	d=$(compiled_run dxbc)
+	sed -i '/^ps = sampler-custom-[a-z]*\.dxbc$/d' "$mod"
+	c=$(compiled_run dxbc-game-ps)
+	compiled_restore
+	[ "$compile$d$c" = 000 ] || fail="$fail exit: compile-ps $compile, dxbc $d, without ps $c;"
+	[ -f run/compiled-dxbc-game-ps.log ] || fail="$fail the run without ps wrote no d3d11_log.txt;"
+	refused=$(grep -a -c "is DXBC, which cannot share a pipeline with the game's DXIL shaders" run/compiled-dxbc.log 2>/dev/null)
+	for side in left right; do
+		grep -a -q "Loaded compiled shader: .*sampler-custom-$side\.dxbc (DXBC, [0-9]* bytes)" run/compiled-dxbc.log 2>/dev/null ||
+			fail="$fail no Loaded compiled shader line for sampler-custom-$side.dxbc;"
+		count=$(grep -a -c "^Compiled shader .*sampler-custom-$side\.dxbc is DXBC, which cannot share a pipeline with the game's DXIL shaders: the draw keeps the game's ps" run/compiled-dxbc.log 2>/dev/null)
+		[ "$count" = 1 ] || fail="$fail the refusal of sampler-custom-$side.dxbc ${count:-0} times (once wanted);"
+	done
+	[ "$refused" = 2 ] || fail="$fail ${refused:-0} refusal lines (2 wanted);"
+	cmp -s run/compiled-dxbc.bmp run/compiled-dxbc-game-ps.bmp || fail="$fail the picture is not that of the game's ps;"
+	new=$(comm -13 <(compiled_stars dxbc-game-ps) <(compiled_stars dxbc))
+	[ -z "$new" ] || fail="$fail *** lines the run without ps has not: $(echo "$new" | head -3 | tr '\n' '|');"
+	if [ -z "$fail" ]; then
+		echo "compiled-dxbc-in-dxil: OK (both .dxbc files loaded as DXBC and each refused once, the picture is that of the game's ps, no *** line the run without ps has not)"
+	else
+		echo "compiled-dxbc-in-dxil: FAILED:$fail"; ok=0
+	fi
+}
+
+# local change 2026-12-09 (h2): game-skin-ps, see the head of this file. game_skin_ini <t7> <null> writes the
+# port's ini to run/Mods/game-skin/game-skin.ini. In the CustomShader, <t7> 1 gives the line ps-t7 = ps-t8 (the
+# port), f gives ps-t7 = a texture from the file test.dds (the control that the mod's own views reach its draw), and
+# 0 no t7 line; <null> 1 gives ps-t7 = null after its run. The index buffer's hash is the one harness.cpp forges for
+# it (GAME_IB_HASH).
+game_skin_ini() {
+	{
+		printf '[ShaderOverrideGameVs]\nhash = af122928234ff1c4\nchecktextureoverride = ib\n\n'
+		printf '[ShaderOverrideGamePs]\nhash = 854b8644492edace\nfilter_index = 8520\n\n'
+		printf '[TextureOverrideGameIb]\nhash = 5ca1ab1e\nif ps == 8520\n\trun = CustomShaderGameSkin\n'
+		[ "$2" = 1 ] && printf '\tps-t7 = null\n'
+		printf 'endif\n\n[CustomShaderGameSkin]\nps = cc3cfeab0aeca88d-ps.dxil\n'
+		[ "$1" = 1 ] && printf 'ps-t7 = ps-t8\n'
+		[ "$1" = f ] && printf 'ps-t7 = ResourceGameSkinFile\n'
+		printf 'drawindexed = auto\n'
+		[ "$1" = f ] && printf '\n[ResourceGameSkinFile]\nfilename = test.dds\n'
+	} > run/Mods/game-skin/game-skin.ini
+}
+
+# game_skin_run <name>: harness.exe dxil game-vs= game-ps= for 320 frames (the report's counts lines come every
+# 300); its output, log and report kept as run/game-skin-<name>.out, .log and .report; prints the exit status
+game_skin_run() {
+	local status
+	rm -f run/d3d11_log.txt run/dx12_report.txt run/game-skin-$1.out run/game-skin-$1.log run/game-skin-$1.report
+	(cd run && timeout 120 ./harness.exe dxil frames=320 game-vs=af122928234ff1c4-vs.dxil \
+		game-ps=854b8644492edace-ps.dxil >game-skin-$1.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/game-skin-$1.log 2>/dev/null
+	cp run/dx12_report.txt run/game-skin-$1.report 2>/dev/null
+	echo $status
+}
+
+# game_skin_t7 <name>: what the report of run <name> has for t7 of the mod's draws, from the "ps textures" line
+# after each "Mod draw" line with the mod's ps (the view the mod bound there, not what the GPU read), and the
+# registers the "Mod draw" line lists as the mod's
+game_skin_t7() {
+	tr -d '\r' < run/game-skin-$1.report | grep -a -A1 'Mod draw: .* ps cc3cfeab0aeca88d (the mod.s)' |
+		sed -n 's/.*\(Textures of the mod at ps-t.*\)/\1/p; s/.*ps textures of .*\( t7 [^,]*\),.*/t7:\1/p' | sort -u | tr '\n' ';'
+}
+
+# game_skin_tables <name>: the descriptor tables the report of run <name> says were copied for views of the mods
+# (its last "Descriptor tables copied:" line: those in the game's reserve plus those in the side heap for mods)
+game_skin_tables() {
+	tr -d '\r' < run/game-skin-$1.report | grep -a 'Descriptor tables copied:' | tail -1 |
+		sed -n 's/.*Descriptor tables copied: \([0-9]*\) in the game.s reserve, \([0-9]*\) in the side heap for mods.*/\1 \2/p' |
+		awk '{ print $1 + $2 }'
+}
+
+run_game_skin_ps() {
+	local dir="${DX12_GAME_SHADERS:-}" f status counts made want stars fail='' full copy null tables tables_none tables_file
+	for f in af122928234ff1c4-vs.dxil 854b8644492edace-ps.dxil cc3cfeab0aeca88d-ps.dxil; do
+		[ -n "$dir" ] && [ -f "$dir/$f" ] || { echo 'game-skin-ps: set DX12_GAME_SHADERS'; ok=0; return; }
+	done
+	[ ! -e run/Mods.game-skin-backup ] || { echo 'game-skin-ps: FAILED: run/Mods.game-skin-backup is left from a run before'; ok=0; return; }
+	mv run/Mods run/Mods.game-skin-backup && mkdir -p run/Mods/game-skin && cp run/d3dx.ini run/d3dx.ini.game-skin-backup || { ok=0; return; }
+	cp "$dir/af122928234ff1c4-vs.dxil" "$dir/854b8644492edace-ps.dxil" run/
+	cp "$dir/cc3cfeab0aeca88d-ps.dxil" case/Mods/mod/test.dds run/Mods/game-skin/
+	sed -i 's/^;dx12_dump_hashes = 1/dx12_dump_hashes = 1/; s/^log_level = disabled$/log_level = info/' run/d3dx.ini
+
+	game_skin_ini 1 1; status=$(game_skin_run port)
+	game_skin_ini 0 1; game_skin_run no-copy >/dev/null
+	game_skin_ini 1 0; game_skin_run no-null >/dev/null
+	game_skin_ini f 1; game_skin_run file >/dev/null
+
+	rm -f run/af122928234ff1c4-vs.dxil run/854b8644492edace-ps.dxil
+	rm -rf run/Mods
+	mv run/Mods.game-skin-backup run/Mods
+	mv run/d3dx.ini.game-skin-backup run/d3dx.ini
+
+	counts=$(tr -d '\r' < run/game-skin-port.report | grep -a 'Mod draws with shaders of their own:' | tail -1)
+	made=$(echo "$counts" | sed -n 's/.*of their own: \([0-9]*\) made with them.*/\1/p')
+	want=$(echo "$counts" | sed -n 's/.*, \([0-9]*\) with the game.s for want of a pipeline.*/\1/p')
+	stars=$(cat run/game-skin-port.log run/game-skin-port.report 2>/dev/null | tr -d '\r' |
+		grep -a -e '\*\*\* No reflection' -e "\*\*\* A mod's draw was made with the game's shaders instead" | sort -u)
+	[ "$status" = 0 ] || fail="$fail exit $status;"
+	grep -aq '^game pipeline made: vs af122928234ff1c4 ps 854b8644492edace ' run/game-skin-port.out || fail="$fail no game pipeline line with the two hashes;"
+	grep -aq 'Mod draw: .* ps cc3cfeab0aeca88d (the mod.s)' run/game-skin-port.report || fail="$fail no Mod draw line with ps cc3cfeab0aeca88d (the mod's);"
+	[ -n "$made" ] && [ "$made" -ge 1 ] && [ "$want" = 0 ] || fail="$fail counts: ${counts:-no counts line};"
+	[ -z "$stars" ] || fail="$fail$(echo "$stars" | head -3 | tr '\n' '|');"
+	full=$(game_skin_t7 port); copy=$(game_skin_t7 no-copy); null=$(game_skin_t7 no-null)
+	tr -d '\r' < run/game-skin-port.out | grep -a '^game ps s\|^game pipeline made'
+	echo "game-skin-ps: ${counts# }"
+	echo "game-skin-ps: t7 of the mod's draw: as the port [$full] without ps-t7 = ps-t8 [$copy] without ps-t7 = null [$null]"
+	# That line is what the mod bound, not what its draw reads. t7 is in a table of the game's root signature, so a
+	# view the mod binds there reaches its draw only through a copy of that table (DrawPath.cpp
+	# apply_shader_resource -> table_descriptor), which the report counts; the file run is the control that a view
+	# of the mod's own does reach it.
+	tables=$(game_skin_tables port); tables_none=$(game_skin_tables no-copy); tables_file=$(game_skin_tables file)
+	echo "game-skin-ps: descriptor tables copied for the mod's views: as the port [$tables] without ps-t7 = ps-t8 [$tables_none] with a texture from a file at t7 instead [$tables_file]"
+	if [ -z "$tables" ] || [ -z "$tables_none" ] || [ -z "$tables_file" ] || [ "$tables_file" = 0 ]; then
+		echo "game-skin-ps: (i) not shown: a run has no table count, or the texture from a file reached no draw either"
+	elif [ "$tables" = "$tables_none" ]; then
+		echo "game-skin-ps: (i) FAILED: ps-t7 = ps-t8 reaches no draw of the mod (as many tables copied as without it), so the mod's ps reads the game's own t7 there (DrawPath.cpp apply_shader_resource leaves out a view of a texture of the game's)"
+	else
+		echo "game-skin-ps: (i) OK: ps-t7 = ps-t8 reaches the mod's draws ($tables tables copied, $tables_none without it)"
+	fi
+	if [ -z "$full" ] || [ -z "$null" ]; then echo "game-skin-ps: (ii) not shown: a run has no line for the mod's draw"
+	elif [ "$full" != "$null" ]; then echo "game-skin-ps: (ii) the mod's binding at t7 changes without ps-t7 = null (binding only: what the draw reads is not shown)"
+	else echo "game-skin-ps: (ii) not shown: the report's line is the same without ps-t7 = null (the report has no line for the game's own draw)"; fi
+	if [ -z "$fail" ]; then
+		echo "game-skin-ps: OK (the mod's compiled ps drawn with a pipeline of its own; (i) and (ii) are the lines above)"
+	else
+		echo "game-skin-ps: FAILED:$fail"; ok=0
+		tr -d '\r' < run/game-skin-port.out | grep -av '^game ps s\|^game pipeline made' | tail -5
+		cat run/game-skin-port.log run/game-skin-port.report 2>/dev/null | tr -d '\r' | grep -a '\*\*\*' | sort -u | head -8
+	fi
+}
+
 for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
@@ -1369,9 +2161,12 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	decay) run_decay ;;
 	refetch) run_refetch ;;
 	draw-batch) run_draw_batch ;;
+	late) run_late ;;
 	fold) run_fold ;;
 	move) run_move ;;
 	lowmip) run_lowmip ;;
+	secondmip) run_secondmip ;;
+	tablecbv) run_tablecbv ;;
 	filter) run_filter ;;
 	present) run_present ;;
 	shape-keys) python check_shape_keys.py run || ok=0 ;;
@@ -1391,6 +2186,15 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
 	dxil-cache) python check_dxil_cache.py run || ok=0 ;;
 	dxil-legacy-atlas) run_legacy_atlas ;;
+	dxil-background) run_dxil_background ;;
+	allocs) run_allocs ;;
+	pool) run_pool ;;
+	pool-zero) run_pool_zero ;;
+	ahead) run_ahead ;;	# local change 2026-12-14 (v23.1)
+	frames) run_frames ;;
+	spike-light) run_spike_light ;;
+	spike-cpu) run_spike_cpu ;;
+	tricks) run_tricks ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;
 	dxil-matched-group) run_dxil_matched_group ;;
@@ -1415,6 +2219,10 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	bundle) run_bundle ;;
 	bundle-draws) run_bundle_draws ;;
 	video) run_video ;;
+	framedump-shaders) run_framedump_shaders ;;
+	compiled-ps-file) run_compiled_ps_file ;;	# local change 2026-12-09 (h2)
+	compiled-dxbc-in-dxil) run_compiled_dxbc_in_dxil ;;	# local change 2026-12-09 (h2)
+	game-skin-ps) run_game_skin_ps ;;	# local change 2026-12-09 (h2)
 	*) sed -n '2,/^[^#]/{ /^[^#]/!p; }' "$here/check.sh"; exit 1 ;;
 	esac
 done

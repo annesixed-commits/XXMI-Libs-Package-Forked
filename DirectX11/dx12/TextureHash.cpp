@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <map>
+#include <unordered_map>
 
 // ComputePitch and ComputeScanlines are what ResourceHash.cpp sizes a texture with
 #include <DirectXTex.h>
@@ -77,6 +78,15 @@ void Dx12TextureDesc(const Dx12ResourceInfo *info, Dx12FormatRule rule, D3D11_TE
 		desc->BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 	desc->CPUAccessFlags = 0;
 	desc->MiscFlags = info->cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
+	// local change 2026-11-21 (v11.14): a hash of the second mip, which
+	// stands in until the top mip's comes, goes by the texture of half the
+	// size whose top mip that is, as a lower texture quality made it under
+	// D3D11: the mods' ...1024 sections (second_mip_uploaded)
+	if (info->has_data_hash && info->data_hash_levels) {
+		desc->Width = max(1u, desc->Width >> info->data_hash_levels);
+		desc->Height = max(1u, desc->Height >> info->data_hash_levels);
+		desc->MipLevels = desc->MipLevels > info->data_hash_levels ? desc->MipLevels - info->data_hash_levels : 1;
+	}
 }
 
 uint32_t Dx12TextureHash(const Dx12ResourceInfo *info, Dx12FormatRule rule)
@@ -315,27 +325,32 @@ struct PendingCopy {
 	PendingKey key;
 	bool had_data_hash;
 	uint32_t had_hash;
+	// v11.14: the data_hash_levels of had_hash
+	UINT had_levels;
 };
 static SRWLOCK copies_lock = SRWLOCK_INIT;
 static std::multimap<PendingKey, PendingCopy> pending_copies;
 
-void Dx12TextureHashDone(ID3D12Resource *texture, UINT64 serial, UINT generation, const uint32_t *data_hash)
+void Dx12TextureHashDone(ID3D12Resource *texture, UINT64 serial, UINT generation, const uint32_t *data_hash, UINT levels)
 {
 	struct Work {
 		PendingKey key;
 		bool known, has_data_hash;
 		uint32_t data_hash;
+		UINT levels;	// v11.14
 	};
-	std::vector<Work> work = { { { texture, serial, generation }, data_hash != NULL, data_hash != NULL, data_hash ? *data_hash : 0 } };
+	std::vector<Work> work = { { { texture, serial, generation }, data_hash != NULL, data_hash != NULL, data_hash ? *data_hash : 0,
+		levels } };
 	bool copy = false;
 
 	while (!work.empty()) {
 		Work at = work.back();
 
 		work.pop_back();
-		if (Dx12FinishTextureHash(at.key.texture, at.key.serial, at.key.generation, at.known, at.has_data_hash, at.data_hash)) {
+		if (Dx12FinishTextureHash(at.key.texture, at.key.serial, at.key.generation, at.known, at.has_data_hash, at.data_hash,
+				at.levels)) {
 			if (at.known && at.has_data_hash)
-				Dx12DumpTexture(at.key.texture, copy ? "copy" : "upload");
+				Dx12DumpTexture(at.key.texture, copy ? "copy" : at.levels ? "second mip" : "upload");
 		} else {
 			InterlockedIncrement64(&dx12_texture_stats.deferred_superseded);
 		}
@@ -347,9 +362,9 @@ void Dx12TextureHashDone(ID3D12Resource *texture, UINT64 serial, UINT generation
 		auto range = pending_copies.equal_range(at.key);
 		for (auto i = range.first; i != range.second; ++i) {
 			if (at.known)
-				work.push_back({ i->second.key, true, at.has_data_hash, at.data_hash });
+				work.push_back({ i->second.key, true, at.has_data_hash, at.data_hash, at.levels });
 			else
-				work.push_back({ i->second.key, true, i->second.had_data_hash, i->second.had_hash });
+				work.push_back({ i->second.key, true, i->second.had_data_hash, i->second.had_hash, i->second.had_levels });
 		}
 		pending_copies.erase(range.first, range.second);
 		ReleaseSRWLockExclusive(&copies_lock);
@@ -382,7 +397,7 @@ void Dx12HashTextureUploadNow(const Dx12TextureUpload *upload)
 	if (hash_mapped(&rest, false, L"after all") < 0)
 		Dx12TextureHashDone(rest.texture, rest.serial, rest.generation, NULL);
 	else
-		Dx12TextureHashDone(rest.texture, rest.serial, rest.generation, &rest.crc);
+		Dx12TextureHashDone(rest.texture, rest.serial, rest.generation, &rest.crc, rest.levels);
 }
 
 void Dx12AbandonTextureUploads(std::vector<Dx12TextureUpload> *uploads)
@@ -392,6 +407,157 @@ void Dx12AbandonTextureUploads(std::vector<Dx12TextureUpload> *uploads)
 		Dx12TextureHashDone(upload.texture, upload.serial, upload.generation, NULL);
 	}
 	uploads->clear();
+}
+
+// Local change 2026-11-19, carried onto PR #9 2026-11-20 (not upstream): a
+// game that plays a video can create a new texture for its frames every so
+// often (ZZZ's videos come as single-mip A8 planes, e.g. 3000x600 + 1504x300,
+// about two new textures a second each), which the per-resource check in
+// Dx12NoteTopMipUpload never catches, so every one of them was hashed (with
+// dx12_defer_upload_hash: hashed at record time until the budget ran out, then
+// copied to readback memory and hashed at a present). This counts first uploads
+// per width, height and format of single-mip, single-slice textures in a
+// single-channel 8-bit format (what video planes use; icons and the textures
+// mods replace are colour or block compressed, so they never take this path).
+// Once a description comes back VIDEO_REPEAT_LIMIT times with less than
+// VIDEO_REPEAT_FRAMES frames between them, textures of that description are not
+// hashed.
+// local change 2026-11-23 (v12.2): that was for the rest of the session, and a
+// load that made nine such textures of one size in a frame or two (masks,
+// lookup tables) counted as a video, after which no texture of that size was
+// hashed again, a mod's override for one of them doing nothing. Two rules more:
+// textures that come less than VIDEO_MIN_GAP_FRAMES after the last one of their
+// description are made together, not a video's next frame (a video's come
+// about 30 frames apart), and count for nothing; and a description not seen for
+// VIDEO_EXPIRE_FRAMES (about five minutes) starts over, so the next textures of
+// it are hashed again: a size wrongly taken for a video gets its hashes back,
+// while a fight's cut-in videos, which come back sooner, stay unhashed.
+static const UINT VIDEO_REPEAT_FRAMES = 180;
+static const UINT VIDEO_REPEAT_LIMIT = 8;
+static const UINT VIDEO_MIN_GAP_FRAMES = 5;
+static const UINT VIDEO_EXPIRE_FRAMES = 18000;
+
+static bool is_video_plane_format(DXGI_FORMAT format)
+{
+	return format == DXGI_FORMAT_A8_UNORM || format == DXGI_FORMAT_R8_UNORM || format == DXGI_FORMAT_R8_TYPELESS;
+}
+
+static bool repeating_description(const D3D12_RESOURCE_DESC &desc)
+{
+	struct Seen {
+		UINT last_frame;
+		UINT repeats;
+		bool video;
+	};
+	static SRWLOCK lock = SRWLOCK_INIT;
+	static std::unordered_map<UINT64, Seen> seen;
+	UINT frame = dx12_frame, gap;
+	UINT64 key;
+	bool video;
+
+	if (desc.MipLevels != 1 || desc.DepthOrArraySize != 1 || !is_video_plane_format(desc.Format))
+		return false;
+
+	key = (desc.Width & 0xffffff) | ((UINT64)(desc.Height & 0xffffff) << 24) | ((UINT64)desc.Format << 48);
+
+	AcquireSRWLockExclusive(&lock);
+	Seen &s = seen[key];	// a new entry starts all zero
+	// v12.2: frames since the last texture of this description, see above
+	gap = s.last_frame ? frame - s.last_frame : VIDEO_EXPIRE_FRAMES;
+	if (gap >= VIDEO_EXPIRE_FRAMES) {
+		s.video = false;
+		s.repeats = 0;
+	} else if (!s.video && gap >= VIDEO_MIN_GAP_FRAMES) {
+		if (gap < VIDEO_REPEAT_FRAMES)
+			s.repeats++;
+		else
+			s.repeats = 0;
+		s.video = s.repeats >= VIDEO_REPEAT_LIMIT;
+	}
+	s.last_frame = frame ? frame : 1;
+	video = s.video;
+	ReleaseSRWLockExclusive(&lock);
+
+	return video;
+}
+
+// local change 2026-11-21 (v11.14): ZZZ uploads a texture's second mip 2-4
+// frames before its top mip, and a character's textures 7-18 frames after its
+// meshes, so a mod's mesh was drawn with the game's textures until the top
+// mips came (Astra Yao: "mod texture glitch for 0.1-0.3 s" on a character's
+// first load; two dump sessions 2026-11-21, own-builds README, v11.14-diag
+// block). A mod has a ...1024 section for each texture as well, the D3D11
+// texture of half the size a lower texture quality made, whose top mip this
+// second mip is: v11.14-diag found the second mip to hash as those (143 of
+// them in a session, all of hers). So until the top mip's hash comes, the
+// second mip's stands in (data_hash_levels 1, see Dx12TextureDesc), hashed
+// the way the top mip is: at record time within the budget, else deferred.
+// The top mip's upload is hashed as it always was and replaces it.
+static void second_mip_uploaded(std::vector<Dx12TextureUpload> *uploads, ID3D12Resource *texture, const Dx12ResourceInfo *info,
+		UINT x, UINT y, UINT z, ID3D12Resource *buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprint, const D3D12_BOX *box)
+{
+	Dx12TextureUpload upload = {};
+	size_t row_bytes = 0, rows = 0, slice_bytes;
+	UINT64 buffer_size;
+	UINT width, height;
+
+	// Only before anything was written to the top mip, and only for a write
+	// of the whole second mip of a plain 2D texture no smaller than a mod
+	// would have a section of half its size for. Whether any mod has one is
+	// not known yet when a game uploads before the mods are loaded.
+	if (info->desc.MipLevels < 2 || info->desc.DepthOrArraySize != 1 || info->cube || info->has_data_hash || info->hash_pending)
+		return;
+	width = max(1u, (UINT)(info->desc.Width >> 1));
+	height = max(1u, info->desc.Height >> 1);
+	if (width < 128 || height < 128 || x || y || z || footprint->Footprint.Width < width || footprint->Footprint.Height < height
+	    || (box && (box->left || box->top || box->front || box->right < width || box->bottom < height)))
+		return;
+	// v15.0: sized as texture_uploaded sizes the top mip since upstream 00a82c46
+	// (DirectXTex, as D3D11's ResourceHash.cpp), so the hash is that of a mod's
+	// texture of this size
+	if (SUCCEEDED(DirectX::ComputePitch(info->desc.Format, width, height, row_bytes, slice_bytes)))
+		rows = DirectX::ComputeScanlines(info->desc.Format, height);
+	if (!row_bytes || !rows)
+		return;
+	if (row_bytes > footprint->Footprint.RowPitch)
+		row_bytes = footprint->Footprint.RowPitch;
+	if (!is_mappable(buffer, &buffer_size) || footprint->Offset > buffer_size
+	    || (UINT64)footprint->Footprint.RowPitch * (rows - 1) + row_bytes > buffer_size - footprint->Offset)
+		return;
+
+	upload.texture = texture;
+	upload.upload = buffer;
+	upload.offset = footprint->Offset;
+	upload.row_pitch = footprint->Footprint.RowPitch;
+	upload.rows = (UINT)rows;
+	upload.row_bytes = row_bytes;
+	upload.limit = G->texture_hash_version ? SIZE_MAX : (size_t)width * height;
+	upload.levels = 1;
+	InterlockedIncrement64(&dx12_texture_stats.second_mips);
+
+	if (G->dx12_defer_upload_hash && uploads) {
+		int complete = 0;
+
+		if (Dx12HashBudgetLeft())
+			complete = hash_mapped(&upload, true, L"second mip");
+		if (complete < 0)
+			return;
+		if (complete) {
+			if (Dx12SetSecondMipHash(texture, upload.crc))
+				Dx12DumpTexture(texture, "second mip");
+			return;
+		}
+		// Not if the top mip was written meanwhile, which goes before it
+		upload.generation = Dx12BeginSecondMipHash(texture, &upload.serial);
+		if (upload.generation)
+			uploads->push_back(upload);
+		return;
+	}
+
+	if (hash_mapped(&upload, false, L"second mip") < 0)
+		return;
+	if (Dx12SetSecondMipHash(texture, upload.crc))
+		Dx12DumpTexture(texture, "second mip");
 }
 
 static void texture_uploaded(std::vector<Dx12TextureUpload> *uploads, ID3D12Resource *texture, UINT subresource, UINT x, UINT y, UINT z,
@@ -413,6 +579,8 @@ static void texture_uploaded(std::vector<Dx12TextureUpload> *uploads, ID3D12Reso
 	}
 	if (subresource) {
 		InterlockedIncrement64(&dx12_texture_stats.other_subresource);
+		if (subresource == 1)	// v11.14
+			second_mip_uploaded(uploads, texture, &info, x, y, z, buffer, footprint, box);
 		return;
 	}
 
@@ -426,8 +594,10 @@ static void texture_uploaded(std::vector<Dx12TextureUpload> *uploads, ID3D12Reso
 
 	// Under D3D11 the first write is the initial data, which is always
 	// hashed, and anything after it an update, which only is with
-	// track_texture_updates.
-	if ((info.has_data_hash || info.hash_pending) && G->track_texture_updates != 1) {
+	// track_texture_updates. v11.14: a hash of the second mip, known or
+	// pending, only stands in until this first write of the top mip.
+	if (((info.has_data_hash && !info.data_hash_levels) || (info.hash_pending && !info.pending_levels))
+	    && G->track_texture_updates != 1) {
 		InterlockedIncrement64(&dx12_texture_stats.update_ignored);
 		return;
 	}
@@ -443,6 +613,14 @@ static void texture_uploaded(std::vector<Dx12TextureUpload> *uploads, ID3D12Reso
 			Dx12SetTextureDataHash(texture, false, 0);
 		if (info.has_data_hash)
 			Dx12DumpTexture(texture, "dynamic");
+		return;
+	}
+
+	// The same for videos that make new textures, see repeating_description.
+	// Only a texture's first upload gets this far, the ones after it are
+	// ignored above unless track_texture_updates = 1.
+	if (!info.has_data_hash && !info.hash_pending && repeating_description(info.desc)) {
+		InterlockedIncrement64(&dx12_texture_stats.dynamic);
 		return;
 	}
 
@@ -474,7 +652,8 @@ static void texture_uploaded(std::vector<Dx12TextureUpload> *uploads, ID3D12Reso
 	upload.limit = G->texture_hash_version ? SIZE_MAX : (size_t)width * height * info.desc.DepthOrArraySize;
 
 	wchar_t what[48] = L"";
-	if (Profiling::Spike::threshold)
+	// v16.4: hot(), was threshold (the name is for a Scope that spike_log_light does not measure)
+	if (Profiling::Spike::hot())
 		swprintf_s(what, L"%ux%u format %d", width, height, (int)info.desc.Format);
 
 	if (G->dx12_defer_upload_hash && uploads) {
@@ -522,10 +701,12 @@ static void propagate_hash(ID3D12Resource *dst, ID3D12Resource *src)
 	if (src_info.hash_pending) {
 		PendingKey copy = { dst };
 
+		// v11.14: what comes, a second mip's hash too, carries the levels
+		// of the source's result (Dx12TextureHashDone)
 		copy.generation = Dx12BeginTextureHash(dst, &copy.serial);
 		if (copy.generation) {
 			pending_copies.insert({ { src, src_info.serial, src_info.hash_generation },
-				{ copy, src_info.has_data_hash, src_info.data_hash } });
+				{ copy, src_info.has_data_hash, src_info.data_hash, src_info.data_hash_levels } });
 			InterlockedIncrement64(&dx12_texture_stats.copy_deferred);
 		}
 		ReleaseSRWLockExclusive(&copies_lock);
@@ -533,11 +714,12 @@ static void propagate_hash(ID3D12Resource *dst, ID3D12Resource *src)
 	}
 	ReleaseSRWLockExclusive(&copies_lock);
 
-	if (!dst_info.hash_pending && src_info.has_data_hash == dst_info.has_data_hash && src_info.data_hash == dst_info.data_hash)
+	if (!dst_info.hash_pending && src_info.has_data_hash == dst_info.has_data_hash && src_info.data_hash == dst_info.data_hash
+	    && src_info.data_hash_levels == dst_info.data_hash_levels)
 		return;
 
 	InterlockedIncrement64(&dx12_texture_stats.copy_propagated);
-	Dx12SetTextureDataHash(dst, src_info.has_data_hash, src_info.data_hash);
+	Dx12SetTextureDataHash(dst, src_info.has_data_hash, src_info.data_hash, src_info.data_hash_levels);
 	Dx12DumpTexture(dst, "copy");
 }
 
